@@ -62,7 +62,7 @@ When `mnemosyne sync` is enabled, memory content travels between instances over 
 | **Unencrypted metadata** (required for routing) | `event_id`, `timestamp`, `device_id`, `operation` |
 | Vector embeddings | Encrypted as part of payload |
 
-**Protection:** Authenticated encryption via `cryptography.fernet.Fernet` (AES-128-CBC) or `nacl.secret.SecretBox` (XSalsa20-Poly1305). The remote server cannot decrypt any payload content. See [Encryption in Mnemosyne Sync](#encryption-in-mnemosyne-sync) below.
+**Protection:** Authenticated encryption via `cryptography.fernet.Fernet` (AES-128-CBC + HMAC). The remote server cannot decrypt any payload content. See [Encryption in Mnemosyne Sync](#encryption-in-mnemosyne-sync) below.
 
 ---
 
@@ -96,8 +96,8 @@ The encryption key never leaves the local instance. The remote instance stores a
 | **Environment variable** | `MNEMOSYNE_SYNC_KEY=<base64-key>` | Medium (env may be logged) | Core, Hermes adapter |
 | **File path** | `--encrypt /path/to/keyfile` | Medium (file perms) | CLI, Hermes adapter |
 | **Raw key string** | `--encrypt <base64-key>` | Low (visible in ps) | CLI, Hermes adapter |
-| **OS keyring** | `MNEMOSYNE_SYNC_KEY_SOURCE=keyring` | High (OS keychain) | Hermes adapter only |
-| **Derived from passphrase** | `MNEMOSYNE_SYNC_PASSPHRASE=<phrase>` | Medium (Argon2id derived) | Hermes adapter only |
+| **OS keyring** | `MNEMOSYNE_SYNC_KEY_SOURCE=keyring` (requires `pip install mnemosyne-hermes[sync]`) | High (OS keychain) | Hermes adapter only |
+| **Derived from passphrase** | `MNEMOSYNE_SYNC_PASSPHRASE=<phrase>` | Medium (PBKDF2-HMAC-SHA256 derived) | Hermes adapter only |
 
 Core `SyncEncryption.from_config()` reads from `$MNEMOSYNE_SYNC_KEY`, a file path, or a raw key string. The Hermes sync adapter adds keyring and passphrase support.
 
@@ -106,7 +106,6 @@ Core `SyncEncryption.from_config()` reads from `$MNEMOSYNE_SYNC_KEY`, a file pat
 `SyncEncryption.derive_key()` converts a passphrase to a 32-byte key:
 
 - **Default:** PBKDF2-HMAC-SHA256 with 600,000 iterations
-- **If argon2-cffi is installed:** Argon2id (memory-hard, recommended)
 
 Note: `from_config()` does not currently call `derive_key()` — passphrases require the Hermes sync adapter or manual key derivation.
 

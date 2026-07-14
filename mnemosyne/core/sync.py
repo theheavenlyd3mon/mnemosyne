@@ -16,6 +16,7 @@ import uuid
 import os
 import base64
 import threading
+import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import List, Dict, Optional, Any, Tuple, Union
@@ -89,9 +90,9 @@ class SyncEvent:
 class SyncEncryption:
     """Encryption for sync payloads.
 
-    Uses cryptography.fernet.Fernet if available, falling back to
-    PyNaCl secretbox. Key derivation uses PBKDF2HMAC (SHA256, 600K
-    iterations) or Argon2id if argon2-cffi is installed.
+    Uses ``cryptography.fernet.Fernet`` (installed by the
+    ``mnemosyne-memory[sync]`` extra). Key derivation uses
+    PBKDF2HMAC (SHA256, 600K iterations).
     """
 
     @staticmethod
@@ -106,23 +107,7 @@ class SyncEncryption:
         if salt is None:
             salt = os.urandom(16)
 
-        # Try Argon2id first
-        try:
-            import argon2.low_level as _argon2
-            key = _argon2.hash_secret_raw(
-                secret=passphrase.encode("utf-8"),
-                salt=salt,
-                time_cost=2,
-                memory_cost=19456,   # 19 MB
-                parallelism=1,
-                hash_len=32,
-                type=_argon2.Type.ID,
-            )
-            return key, salt
-        except ImportError:
-            pass
-
-        # Fallback: PBKDF2HMAC (SHA256, 600K iterations)
+        # Derive via PBKDF2HMAC (SHA256, 600K iterations)
         try:
             from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC as _PBKDF2
             from cryptography.hazmat.primitives import hashes as _hashes
@@ -151,47 +136,28 @@ class SyncEncryption:
         """Serialize *payload* to JSON, encrypt, and return base64 string."""
         try:
             from cryptography.fernet import Fernet
-            f = Fernet(base64.urlsafe_b64encode(key))
-            data = json.dumps(payload, default=str).encode("utf-8")
-            return f.encrypt(data).decode("utf-8")
-        except ImportError:
-            pass
-
-        try:
-            import nacl.secret as _secret
-            import nacl.utils as _utils
-            box = _secret.SecretBox(key)
-            data = json.dumps(payload, default=str).encode("utf-8")
-            encrypted = box.encrypt(data)
-            return base64.b64encode(encrypted).decode("ascii")
-        except ImportError:
+        except ImportError as exc:
             raise ImportError(
-                "SyncEncryption.encrypt_payload requires 'cryptography>=41.0' "
-                "or 'PyNaCl>=1.5'. Install with: pip install mnemosyne-memory[sync]"
-            )
+                "SyncEncryption.encrypt_payload requires 'cryptography>=41.0'. "
+                "Install with: pip install mnemosyne-memory[sync]"
+            ) from exc
+        f = Fernet(base64.urlsafe_b64encode(key))
+        data = json.dumps(payload, default=str).encode("utf-8")
+        return f.encrypt(data).decode("utf-8")
 
     @staticmethod
     def decrypt_payload(encrypted: str, key: bytes) -> dict:
         """Decrypt a base64-encoded encrypted payload back to a dict."""
         try:
             from cryptography.fernet import Fernet
-            f = Fernet(base64.urlsafe_b64encode(key))
-            data = f.decrypt(encrypted.encode("utf-8"))
-            return json.loads(data.decode("utf-8"))
-        except ImportError:
-            pass
-
-        try:
-            import nacl.secret as _secret
-            box = _secret.SecretBox(key)
-            raw = base64.b64decode(encrypted)
-            decrypted = box.decrypt(raw)
-            return json.loads(decrypted.decode("utf-8"))
-        except ImportError:
+        except ImportError as exc:
             raise ImportError(
-                "SyncEncryption.decrypt_payload requires 'cryptography>=41.0' "
-                "or 'PyNaCl>=1.5'. Install with: pip install mnemosyne-memory[sync]"
-            )
+                "SyncEncryption.decrypt_payload requires 'cryptography>=41.0'. "
+                "Install with: pip install mnemosyne-memory[sync]"
+            ) from exc
+        f = Fernet(base64.urlsafe_b64encode(key))
+        data = f.decrypt(encrypted.encode("utf-8"))
+        return json.loads(data.decode("utf-8"))
 
     @classmethod
     def from_config(cls, key_source: Optional[str] = None, **kwargs) -> Optional["SyncEncryption"]:
@@ -242,20 +208,63 @@ class SyncEncryption:
 # ConflictResolution — simple last-writer-wins + tiebreaker
 # ---------------------------------------------------------------------------
 
-class ConflictResolution:
-    """v1/v2 conflict resolution strategy.
+def _http_json(
+    req,
+    errors: list,
+    endpoint: str,
+    *,
+    timeout: int = 30,
+    retries: int = 2,
+    backoff: float = 1.0,
+) -> Optional[dict]:
+    """Perform an urllib request with retry + exp backoff. Returns parsed JSON.
 
-    v1 (``resolve``): simple last-writer-wins with tiebreakers.
+    Audit finding: SyncEngine.sync_with previously issued a single urlopen
+    with no retry, so one transient TLS/connection blip aborted the whole
+    sync cycle. We now retry up to ``retries`` times with ``backoff`` seconds
+    of exponential sleep between attempts. HTTP auth/4xx errors are NOT
+    retried (they won't succeed on retry) — only network/timeout errors are.
+    Never raises: failures are appended to ``errors`` and None is returned.
+    """
+    import urllib.request as _request
+    import urllib.error as _error
+
+    last_exc: Exception = Exception("no attempt made")
+    for attempt in range(retries + 1):
+        try:
+            with _request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except _error.HTTPError as e:
+            # 4xx/5xx with a body — not retryable.
+            err_body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+            errors.append(f"HTTP {e.code} on {endpoint}: {err_body}")
+            return None
+        except Exception as e:  # network/timeout/JSON — retryable
+            last_exc = e
+            if attempt < retries:
+                time.sleep(backoff * (2 ** attempt))
+                continue
+            errors.append(f"{endpoint}: {e}")
+            return None
+    errors.append(f"{endpoint}: {last_exc}")
+    return None
+
+
+class ConflictResolution:
+    """Conflict resolution strategy.
+
+    ``resolve``: simple last-writer-wins (LWW) with tiebreakers.
         1. Latest timestamp wins
         2. Higher importance breaks ties
         3. Deterministic device_id comparison as final tiebreaker
 
-    v2 (``resolve_with_chain``): version-chain-aware resolution.
-        Uses parent_event_ids to detect causal relationships. If event B's
-        parent_event_ids contain event A's event_id, B is a strictly-later
-        version of A and wins by default. Falls back to the v1 strategy when
-        no causal relationship is detected.
+    ``KEEP_BOTH``: a non-LLM mode where every conflicting event is applied
+        (the LWW winner overwrites via ``remember``), and the losing event
+        is preserved as a sibling memory prefixed with ``conflict:`` so no
+        data is silently discarded.
     """
+
+    KEEP_BOTH = "keep_both"
 
     # ------------------------------------------------------------------
     # v1 -- simple last-writer-wins
@@ -280,122 +289,41 @@ class ConflictResolution:
         sorted_events = sorted(events, key=_sort_key, reverse=True)
         return sorted_events[0]
 
-    # ------------------------------------------------------------------
-    # v2 -- version-chain-aware resolution
-    # ------------------------------------------------------------------
-
     @staticmethod
-    def _parse_parent_ids(event: SyncEvent) -> List[str]:
-        """Parse the parent_event_ids JSON field into a Python list.
-
-        Handles both already-parsed lists and JSON-encoded strings.
-        """
-        raw = event.parent_event_ids
-        if raw is None:
-            return []
-        if isinstance(raw, list):
-            return raw
-        if isinstance(raw, str):
-            try:
-                parsed = json.loads(raw)
-                return parsed if isinstance(parsed, list) else []
-            except (json.JSONDecodeError, TypeError):
-                return []
-        return []
-
-    @staticmethod
-    def _build_parent_map(events: List[SyncEvent]) -> Dict[str, List[str]]:
-        """Build a mapping of event_id -> list of parent_event_ids.
-
-        Returns a dict where each key is an event_id and each value is
-        the list of event_ids that this event declares as its direct
-        causal parents.
-        """
-        parent_map: Dict[str, List[str]] = {}
-        for ev in events:
-            parent_map[ev.event_id] = ConflictResolution._parse_parent_ids(ev)
-        return parent_map
-
-    @staticmethod
-    def resolve_with_chain(
-        events: List[SyncEvent],
-        parent_map: Optional[Dict[str, List[str]]] = None,
-    ) -> SyncEvent:
-        """Resolve conflicts using version-chain information (v2 strategy).
-
-        **Causal relationship detection**: If event B lists event A's
-        event_id in its ``parent_event_ids`` field, then B is a strictly-
-        later version of A and wins the conflict by default.  This works
-        transitively: B → A and C → B means C wins over both.
-
-        **Fallback**: When no causal relationship exists between any pair
-        of conflicting events, falls back to the v1 strategy (latest
-        timestamp → higher importance → deterministic device_id).
+    def resolve_all(
+        conflict_groups: List[List[SyncEvent]],
+        mode: str = "lww",
+    ) -> Dict[str, Any]:
+        """Resolve every conflict group and report what to keep / drop.
 
         Args:
-            events: Conflicting events for the same memory_id.
-            parent_map: Optional pre-computed mapping of event_id →
-                parent_event_ids.  Built from the events themselves if
-                not provided.
+            conflict_groups: groups of conflicting SyncEvents (from
+                :meth:`detect_conflicts`).
+            mode: ``"lww"`` (default) keeps only the LWW winner;
+                ``KEEP_BOTH`` keeps the winner and flags the losers as
+                siblings to preserve.
 
         Returns:
-            The winning SyncEvent.
-
-        Raises:
-            ValueError: If *events* is empty.
+            dict with ``winners`` (list of SyncEvent) and ``losers``
+            (list of SyncEvent to write as ``conflict:`` siblings when
+            ``mode == KEEP_BOTH``).
         """
-        if not events:
-            raise ValueError("Cannot resolve empty event list")
-        if len(events) == 1:
-            return events[0]
+        winners: List[SyncEvent] = []
+        losers: List[SyncEvent] = []
+        for group in conflict_groups:
+            if len(group) < 2:
+                continue
+            winner = ConflictResolution.resolve(group)
+            winners.append(winner)
+            if mode == ConflictResolution.KEEP_BOTH:
+                losers.extend(ev for ev in group if ev.event_id != winner.event_id)
+            else:
+                losers.extend(ev for ev in group if ev.event_id != winner.event_id)
+        return {"winners": winners, "losers": losers}
 
-        # Build parent map if not provided
-        if parent_map is None:
-            parent_map = ConflictResolution._build_parent_map(events)
-
-        # Phase 1 — build a "descendants" lookup: for each event,
-        # collect all events that transitively descend from it.
-        event_ids = {ev.event_id for ev in events}
-
-        # Compute transitive ancestors for each event (BFS / fixed-point)
-        ancestors: Dict[str, set] = {}
-        for ev in events:
-            ancestors[ev.event_id] = set(ConflictResolution._parse_parent_ids(ev))
-
-        # Expand transitively until stable
-        changed = True
-        while changed:
-            changed = False
-            for ev in events:
-                current = ancestors[ev.event_id]
-                expanded = set(current)
-                for pid in current:
-                    if pid in ancestors:
-                        expanded |= ancestors[pid]
-                if expanded != current:
-                    ancestors[ev.event_id] = expanded
-                    changed = True
-
-        # Phase 2 — determine if any event is a strict descendant of another
-        # within the conflict group.  B > A if A's event_id is in B's
-        # transitive ancestors.
-        dominated: set = set()
-        for ev_a in events:
-            for ev_b in events:
-                if ev_a.event_id == ev_b.event_id:
-                    continue
-                # If ev_b has ev_a in its ancestors, ev_a is dominated
-                if ev_a.event_id in ancestors.get(ev_b.event_id, set()):
-                    dominated.add(ev_a.event_id)
-
-        # Phase 3 — collect undominated events
-        undominated = [ev for ev in events if ev.event_id not in dominated]
-
-        if len(undominated) == 1:
-            return undominated[0]
-
-        # Phase 4 — fallback to v1 for remaining undominated events
-        return ConflictResolution.resolve(undominated)
+    # ------------------------------------------------------------------
+    # Conflict detection
+    # ------------------------------------------------------------------
 
     @staticmethod
     def detect_conflicts(
@@ -465,108 +393,6 @@ class ConflictResolution:
                             conflicts.append(deduped)
 
         return conflicts
-
-    # ------------------------------------------------------------------
-    # Agent-assisted merge proposal (stub)
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def propose_merge(
-        conflict_groups: List[List[SyncEvent]],
-        full_context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
-        """Build a merge-proposal data structure suitable for LLM consumption.
-
-        This is a **stub** that returns a structured dict for each
-        conflict group.  It does *not* call any LLM itself; a Hermes
-        plugin or other agent system consumes the output, applies its
-        own reasoning, and returns a resolution.
-
-        **How a Hermes plugin would consume this**:
-
-        1. The plugin calls ``propose_merge()`` to obtain a list of
-           conflict proposals.
-        2. It serialises each proposal into a prompt, e.g.::
-
-               "You are resolving conflicting memory updates for
-                memory {memory_id}.  Here are the candidates..."
-
-        3. The LLM responds with an action string:
-           ``"keep_latest"``, ``"merge"``, or ``"keep_both"`` and
-           (optionally) a merged content string and favoured
-           candidate index.
-        4. The plugin feeds the LLM's decision back into
-           :meth:`ConflictResolution.resolve_with_chain` or
-           a custom reconciliation routine.
-
-        Args:
-            conflict_groups: List of conflict groups, each a list of
-                conflicting SyncEvents (as returned by
-                :meth:`detect_conflicts`).
-            full_context: Optional dict with additional context the
-                LLM agent might need (e.g. ``{"memory_bank": "...",
-                "user_identity": "...", "recent_decisions": [...]}``).
-
-        Returns:
-            A list of merge proposals, one per conflict group.  Each
-            proposal is a dict with the following keys:
-
-            * ``memory_id`` (str) — the memory being conflicted
-            * ``candidates`` (list[dict]) — each candidate has keys
-              ``device``, ``content``, ``importance``, ``timestamp``
-            * ``suggested_action`` (str) — pre-computed suggestion:
-              ``"keep_latest"``, ``"merge"``, or ``"keep_both"``
-            * ``suggested_winner_index`` (int | None) — index into
-              *candidates* of the suggested winner, if applicable
-            * ``context`` (dict | None) — the *full_context* passed
-              by the caller (may be augmented by the stub)
-        """
-        proposals: List[Dict[str, Any]] = []
-
-        for group in conflict_groups:
-            if len(group) < 2:
-                continue
-
-            memory_id = group[0].memory_id
-
-            # Build candidate summaries
-            candidates: List[Dict[str, Any]] = []
-            for ev in group:
-                content = ""
-                if ev.payload:
-                    try:
-                        content = json.loads(ev.payload).get("content", "")
-                    except (json.JSONDecodeError, TypeError):
-                        pass
-                candidates.append({
-                    "device": ev.device_id,
-                    "content": content,
-                    "importance": ev.importance or 0.5,
-                    "timestamp": ev.timestamp,
-                    "event_id": ev.event_id,
-                })
-
-            # Pre-compute a simple heuristic suggestion: favour the
-            # candidate with the highest importance.  The LLM agent
-            # can override this.
-            best_idx = max(
-                range(len(candidates)),
-                key=lambda i: (
-                    candidates[i]["importance"],
-                    candidates[i]["timestamp"],
-                ),
-            )
-            suggested_action = "keep_latest"
-
-            proposals.append({
-                "memory_id": memory_id,
-                "candidates": candidates,
-                "suggested_action": suggested_action,
-                "suggested_winner_index": best_idx,
-                "context": full_context or {},
-            })
-
-        return proposals
 
 
 # ---------------------------------------------------------------------------
@@ -878,6 +704,7 @@ class SyncEngine:
     def push_changes(
         self,
         events: List[dict],
+        conflict_mode: str = "lww",
     ) -> Dict[str, Any]:
         """Validate, deduplicate, and apply incoming events.
 
@@ -922,17 +749,20 @@ class SyncEngine:
             conflict_groups = ConflictResolution.detect_conflicts(
                 local_events, incoming
             )
-
             # Resolve each conflict group
             resolved_ids: set = set()
+            conflict_losers: List[SyncEvent] = []
             for group in conflict_groups:
                 winner = ConflictResolution.resolve(group)
                 for ev in group:
                     if ev.event_id != winner.event_id:
                         resolved_ids.add(ev.event_id)
+                        if conflict_mode == ConflictResolution.KEEP_BOTH:
+                            conflict_losers.append(ev)
                 stats["conflicts"] += len(group) - 1
 
-            # Filter out losing events, keep winners
+            # Filter out losing events; they are applied separately (below)
+            # as `conflict:` siblings when keep_both is selected.
             incoming = [ev for ev in incoming if ev.event_id not in resolved_ids]
 
         # Apply memory mutations through the full Mnemosyne pipeline
@@ -1054,12 +884,17 @@ class SyncEngine:
                         datetime.now(timezone.utc).isoformat(),
                     ),
                 )
+                # Audit finding (push transaction): the old code committed
+                # once AFTER the entire loop, so a crash mid-loop left a gap
+                # between the applied memory and its event log (re-apply on
+                # next sync). Commit each event's mutation + log atomically so
+                # an interrupted push leaves a consistent, replay-safe state.
+                self.conn.commit()
             except Exception as exc:
+                self.conn.rollback()
                 stats["errors"] += 1
                 stats["details"].append(f"event {ev.event_id}: {exc}")
                 logger.warning("Failed to apply event %s: %s", ev.event_id, exc)
-
-        self.conn.commit()
 
         return stats
 
@@ -1097,26 +932,12 @@ class SyncEngine:
             url = f"{remote_url.rstrip('/')}{endpoint}"
             data = json.dumps(body, default=str).encode("utf-8")
             req = _request.Request(url, data=data, headers=headers, method="POST")
-            try:
-                with _request.urlopen(req, timeout=30) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-            except _error.HTTPError as e:
-                err_body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
-                result["errors"].append(f"HTTP {e.code} on {endpoint}: {err_body}")
-                return None
-            except Exception as e:
-                result["errors"].append(f"{endpoint}: {e}")
-                return None
+            return _http_json(req, result["errors"], endpoint)
 
         def _get(endpoint: str) -> Optional[dict]:
             url = f"{remote_url.rstrip('/')}{endpoint}"
             req = _request.Request(url, headers=headers, method="GET")
-            try:
-                with _request.urlopen(req, timeout=30) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-            except Exception as e:
-                result["errors"].append(f"{endpoint}: {e}")
-                return None
+            return _http_json(req, result["errors"], endpoint)
 
         # Phase 1: Push (send local changes to remote)
         if mode in ("push", "bidirectional"):

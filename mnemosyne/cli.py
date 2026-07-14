@@ -660,16 +660,36 @@ def cmd_sync_generate_key(args):
     print(f"\nStore this key securely. It is the only way to decrypt synced payloads.", file=sys.stderr)
 
 
+def _resolve_dr_key():
+    """Resolve an optional DR encryption key from env (mirrors dr/recovery._resolve_dr_key).
+
+    MNEMOSYNE_BACKUP_KEY first, else MNEMOSYNE_SYNC_KEY (reuse sync key).
+    Returns None when unset — backups are then cleartext (gap is visible via
+    metadata encrypted=False).
+    """
+    import base64, hashlib, os
+    raw = os.environ.get("MNEMOSYNE_BACKUP_KEY") or os.environ.get("MNEMOSYNE_SYNC_KEY")
+    if not raw:
+        return None
+    raw = raw.strip()
+    try:
+        return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+    except Exception:
+        return hashlib.sha256(raw.encode("utf-8")).digest()
+
+
 def cmd_backup(args):
     """Create a compressed backup of the database."""
     from mnemosyne.dr.recovery import create_backup
     output_dir = Path(args[0]) if args else None
     try:
-        result = create_backup(backup_dir=output_dir)
+        result = create_backup(backup_dir=output_dir, encryption_key=_resolve_dr_key())
         print(f"Backup created: {result['backup_path']}")
         print(f"  Original size: {result['original_size']:,} bytes")
         print(f"  Backup size:   {result['backup_size']:,} bytes")
         print(f"  Checksum:      {result['db_checksum']}")
+        if not result.get("encrypted"):
+            print("  Encryption:    NONE (set MNEMOSYNE_BACKUP_KEY/MNEMOSYNE_SYNC_KEY to encrypt at rest)")
     except Exception as e:
         _fail(str(e))
 
@@ -680,7 +700,7 @@ def cmd_restore(args):
         _usage("Usage: mnemosyne restore <backup_file.db.gz>")
     from mnemosyne.dr.recovery import restore_backup
     try:
-        result = restore_backup(Path(args[0]))
+        result = restore_backup(Path(args[0]), encryption_key=_resolve_dr_key())
         status = "valid" if result["integrity_check"] else "corrupt"
         print(f"Restored from: {result['backup_used']}")
         print(f"  Database:     {result['database_path']}")
@@ -829,8 +849,10 @@ def cmd_reindex(args):
     if not no_backup:
         try:
             from mnemosyne.dr.recovery import create_backup
-            backup = create_backup()
+            backup = create_backup(encryption_key=_resolve_dr_key())
             print(f"Backup created: {backup['backup_path']}")
+            if not backup.get("encrypted"):
+                print("  Encryption: NONE (set MNEMOSYNE_BACKUP_KEY/MNEMOSYNE_SYNC_KEY to encrypt at rest)")
         except Exception as e:
             _fail(f"Backup failed (use --no-backup to skip): {e}")
 

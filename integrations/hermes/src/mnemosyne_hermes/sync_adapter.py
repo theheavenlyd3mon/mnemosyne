@@ -307,7 +307,12 @@ class SyncAdapter:
             })
 
         cursor = self._engine._meta_get("last_sync_cursor") or ""
-        result = self._http_post("/sync/pull", {"since_token": cursor or None})
+        # NOTE: the sync server's /sync/pull expects the cursor under the
+        # "since" key (see sync_server._handle_pull), NOT "since_token".
+        # Sending "since_token" made the server ignore it and re-send the
+        # ENTIRE event log on every pull (audit finding: incremental-sync
+        # cursor bug).
+        result = self._http_post("/sync/pull", {"since": cursor or None})
 
         if result.get("status") != "ok":
             return json.dumps(result)

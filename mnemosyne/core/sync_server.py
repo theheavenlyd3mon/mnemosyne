@@ -43,6 +43,23 @@ class SyncHTTPHandler(BaseHTTPRequestHandler):
     sync_engine: Any = None
     api_key: Optional[str] = None
     jwt_secret: Optional[str] = None
+    # CORS allowlist (audit finding: previously hardcoded to "*" on an
+    # authenticated API even though no browser client exists). Empty by
+    # default = no CORS at all. Set via run_sync_server(cors_origins=[...])
+    # only if a real browser client is introduced.
+    cors_origins: list = []
+
+    @classmethod
+    def _cors_origin(cls, request_origin: Optional[str]) -> Optional[str]:
+        """Return the allowed origin header value, or None to send no CORS.
+
+        No browser client ships with mnemosyne-sync, so the default is to
+        emit NO Access-Control-Allow-Origin header at all. If cors_origins
+        is configured, echo back only an exact match (never "*").
+        """
+        if not cls.cors_origins or not request_origin:
+            return None
+        return request_origin if request_origin in cls.cors_origins else None
 
     # Silence default HTTP server logs (we use our own logger)
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -56,7 +73,9 @@ class SyncHTTPHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        _cors = self._cors_origin(self.headers.get("Origin"))
+        if _cors:
+            self.send_header("Access-Control-Allow-Origin", _cors)
         if headers:
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -167,11 +186,13 @@ class SyncHTTPHandler(BaseHTTPRequestHandler):
 
     # --- CORS preflight ---
     def do_OPTIONS(self) -> None:
+        _cors = self._cors_origin(self.headers.get("Origin"))
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        self.send_header("Access-Control-Max-Age", "86400")
+        if _cors:
+            self.send_header("Access-Control-Allow-Origin", _cors)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
 
     # --- POST /sync/pull ---

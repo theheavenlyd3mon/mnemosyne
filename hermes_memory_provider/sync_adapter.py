@@ -32,6 +32,7 @@ import os
 import threading
 import urllib.request
 import urllib.error
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -307,7 +308,12 @@ class SyncAdapter:
             })
 
         cursor = self._engine._meta_get("last_sync_cursor") or ""
-        result = self._http_post("/sync/pull", {"since_token": cursor or None})
+        # NOTE: the sync server's /sync/pull expects the cursor under the
+        # "since" key (see sync_server._handle_pull), NOT "since_token".
+        # Sending "since_token" made the server ignore it and re-send the
+        # ENTIRE event log on every pull (audit finding: incremental-sync
+        # cursor bug).
+        result = self._http_post("/sync/pull", {"since": cursor or None})
 
         if result.get("status") != "ok":
             return json.dumps(result)
@@ -367,8 +373,14 @@ class SyncAdapter:
 
     # --- HTTP transport (stdlib-only, no external deps) --------------------
 
-    def _http_post(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """POST JSON to the remote sync server. Never raises."""
+    def _http_post(self, path: str, payload: Dict[str, Any], retries: int = 2, backoff: float = 1.0) -> Dict[str, Any]:
+        """POST JSON to the remote sync server with retry + backoff. Never raises.
+
+        Audit finding: the previous implementation issued a single urlopen
+        with no retry, so a transient connection/TLS blip aborted the sync.
+        Network/timeout errors are now retried with exponential backoff;
+        HTTP status errors are not retried (they won't succeed on retry).
+        """
         url = self.remote.rstrip("/") + path
         data = json.dumps(payload).encode("utf-8")
 
@@ -381,16 +393,24 @@ class SyncAdapter:
 
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
 
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            logger.debug("Sync HTTP %d from %s: %s", exc.code, url, exc.reason)
-            body = exc.read().decode("utf-8", errors="replace")
+        last_exc: Exception = Exception("no attempt made")
+        for attempt in range(retries + 1):
             try:
-                return json.loads(body)
-            except json.JSONDecodeError:
-                return {"status": "error", "error": f"HTTP {exc.code}: {exc.reason}"}
-        except Exception as exc:
-            logger.debug("Sync request failed: %s", exc)
-            return {"status": "error", "error": str(exc)}
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                logger.debug("Sync HTTP %d from %s: %s", exc.code, url, exc.reason)
+                body = exc.read().decode("utf-8", errors="replace")
+                try:
+                    return json.loads(body)
+                except json.JSONDecodeError:
+                    return {"status": "error", "error": f"HTTP {exc.code}: {exc.reason}"}
+            except Exception as exc:
+                last_exc = exc
+                if attempt < retries:
+                    time.sleep(backoff * (2 ** attempt))
+                    continue
+                logger.debug("Sync request failed: %s", exc)
+                return {"status": "error", "error": str(exc)}
+        logger.debug("Sync request failed (retries exhausted): %s", last_exc)
+        return {"status": "error", "error": str(last_exc)}

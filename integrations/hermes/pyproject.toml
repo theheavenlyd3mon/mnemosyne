@@ -29,9 +29,12 @@ classifiers = [
 [project.optional-dependencies]
 llm = ["mnemosyne-memory[llm]>=3.11.1"]
 mcp = ["mnemosyne-memory[mcp]>=3.11.1"]
+# sync: pulls in the encrypted-sync extra (cryptography) and the optional
+# OS-keyring backend used by MNEMOSYNE_SYNC_KEY_SOURCE=keyring.
+sync = ["mnemosyne-memory[sync]>=3.11.1", "keyring>=24.0"]
 test = ["pytest>=7.0"]
 dev = ["mnemosyne-hermes[test]", "build", "twine"]
-all = ["mnemosyne-memory[all]>=3.11.1"]
+all = ["mnemosyne-memory[all]>=3.11.1", "keyring>=24.0"]
 
 [project.entry-points."hermes_agent.plugins"]
 mnemosyne = "mnemosyne_hermes:register"

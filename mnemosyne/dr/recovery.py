@@ -8,12 +8,15 @@ import gzip
 import io
 import os
 import json
+import logging
 import hashlib
 import shutil
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def get_default_paths():
@@ -43,7 +46,7 @@ def get_default_paths():
     return data_dir, backup_dir, db_path
 
 
-def create_backup(db_path: Path = None, backup_dir: Path = None) -> Dict:
+def create_backup(db_path: Path = None, backup_dir: Path = None, encryption_key: Optional[bytes] = None) -> Dict:
     """
     Create a compressed backup of the database.
     
@@ -101,7 +104,30 @@ def create_backup(db_path: Path = None, backup_dir: Path = None) -> Dict:
     # Calculate checksums
     db_checksum = hashlib.sha256(db_path.read_bytes()).hexdigest()[:16]
     backup_checksum = hashlib.sha256(backup_path.read_bytes()).hexdigest()[:16]
-    
+
+    # Encrypt the backup at rest when a key is available (audit finding:
+    # DR backups previously stored plaintext PII). Encryption requires the
+    # optional 'cryptography' dependency (pulled in by the [sync] extra); if
+    # it is not installed we fall back to cleartext but mark encrypted=False
+    # and warn, so the gap is visible rather than silent.
+    encrypted = False
+    if encryption_key:
+        try:
+            from cryptography.fernet import Fernet
+            f = Fernet(encryption_key)
+            raw = backup_path.read_bytes()
+            backup_path.write_bytes(f.encrypt(raw))
+            encrypted = True
+            # Recompute checksum over the now-encrypted bytes so restore can
+            # detect tampering/bit-rot on the ciphertext.
+            backup_checksum = hashlib.sha256(backup_path.read_bytes()).hexdigest()[:16]
+        except ImportError:
+            logger.warning(
+                "DR encryption requested but 'cryptography' is not installed; "
+                "backup written in CLEARTEXT. Install with: "
+                "pip install mnemosyne-memory[sync]"
+            )
+
     # Create metadata
     metadata = {
         "timestamp": timestamp,
@@ -109,7 +135,8 @@ def create_backup(db_path: Path = None, backup_dir: Path = None) -> Dict:
         "backup_size": backup_path.stat().st_size,
         "db_checksum": db_checksum,
         "backup_checksum": backup_checksum,
-        "compressed": True
+        "compressed": True,
+        "encrypted": encrypted,
     }
     
     # Save metadata
@@ -124,7 +151,7 @@ def create_backup(db_path: Path = None, backup_dir: Path = None) -> Dict:
     }
 
 
-def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
+def restore_backup(backup_path: Path, db_path: Path = None, encryption_key: Optional[bytes] = None) -> Dict:
     """
     Restore database from a compressed backup.
     
@@ -140,17 +167,56 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
     
     if not backup_path.exists():
         raise FileNotFoundError(f"Backup not found: {backup_path}")
-    
+
+    # Load metadata and verify the backup checksum BEFORE touching the live
+    # DB (audit finding: restore previously only ran integrity_check on the
+    # restored copy and ignored backup_checksum, so a corrupted/tampered
+    # backup could be applied silently).
+    meta_path = backup_path.with_suffix('.gz.json')
+    expected_checksum = None
+    was_encrypted = False
+    if meta_path.exists():
+        try:
+            with open(meta_path) as f:
+                _meta = json.load(f)
+            expected_checksum = _meta.get("backup_checksum")
+            was_encrypted = bool(_meta.get("encrypted"))
+        except Exception:
+            pass
+
+    if expected_checksum:
+        actual = hashlib.sha256(backup_path.read_bytes()).hexdigest()[:16]
+        if actual != expected_checksum:
+            raise ValueError(
+                f"Backup checksum mismatch ({actual} != {expected_checksum}): "
+                f"backup is corrupt or tampered; refusing to restore."
+            )
+
     # Create emergency backup of current DB
     if db_path.exists():
         emergency_path = db_path.with_suffix('.emergency_backup.db')
         shutil.copy2(db_path, emergency_path)
-    
-    # Decompress and restore using sqlite3 backup API
-    db_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # Decompress (and decrypt, if this backup was encrypted at rest)
     with gzip.open(backup_path, "rb") as f_in:
-        sql_dump = f_in.read().decode("utf-8")
+        sql_dump_bytes = f_in.read()
+    if was_encrypted and encryption_key:
+        try:
+            from cryptography.fernet import Fernet
+            f = Fernet(encryption_key)
+            sql_dump_bytes = f.decrypt(sql_dump_bytes)
+        except ImportError:
+            raise RuntimeError(
+                "Cannot decrypt backup: 'cryptography' is not installed. "
+                "Install with: pip install mnemosyne-memory[sync]"
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Failed to decrypt backup: {exc}")
+    elif was_encrypted and not encryption_key:
+        raise ValueError(
+            "Backup is encrypted but no encryption_key supplied; refusing to restore."
+        )
+    sql_dump = sql_dump_bytes.decode("utf-8")
 
     # Rebuild DB in-memory, then backup to target file
     mem_db = sqlite3.connect(":memory:")
@@ -333,7 +399,29 @@ def health_check() -> Dict:
 # CLI interface
 if __name__ == "__main__":
     import sys
-    
+    import os
+    import base64
+
+    def _resolve_dr_key() -> Optional[bytes]:
+        """Resolve an optional DR encryption key from env/config.
+
+        Sources (first hit wins): MNEMOSYNE_BACKUP_KEY (raw base64 or a
+        32-byte url-safe Fernet key), then reuse MNEMOSYNE_SYNC_KEY if set
+        (the same key already protects sync payloads). Returns None when no
+        key is configured, in which case backups are written in cleartext
+        (and the audit gap is visible via metadata encrypted=False).
+        """
+        raw = os.environ.get("MNEMOSYNE_BACKUP_KEY") or os.environ.get("MNEMOSYNE_SYNC_KEY")
+        if not raw:
+            return None
+        raw = raw.strip()
+        # Accept a 32-url-safe-base64 Fernet key directly; otherwise derive a
+        # 32-byte key via SHA256 (so any passphrase works as the DR key).
+        try:
+            return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+        except Exception:
+            return hashlib.sha256(raw.encode("utf-8")).digest()
+
     if len(sys.argv) < 2:
         print("Usage: python -m mnemosyne.dr [backup|restore|emergency|verify|list|health|rotate]")
         sys.exit(1)
@@ -341,11 +429,11 @@ if __name__ == "__main__":
     cmd = sys.argv[1]
     
     if cmd == "backup":
-        result = create_backup()
+        result = create_backup(encryption_key=_resolve_dr_key())
         print(json.dumps(result, indent=2))
     
     elif cmd == "restore" and len(sys.argv) > 2:
-        result = restore_backup(Path(sys.argv[2]))
+        result = restore_backup(Path(sys.argv[2]), encryption_key=_resolve_dr_key())
         print(json.dumps(result, indent=2))
     
     elif cmd == "emergency":

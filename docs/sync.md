@@ -396,10 +396,10 @@ mnemosyne sync --remote https://my-vps:8765 --encrypt
 
 ### Dependencies
 
-Encryption uses **PyNaCl** (libsodium bindings) when installed, or the `cryptography` package as fallback.
+Encryption uses **`cryptography.fernet.Fernet`** (AES-128-CBC + HMAC), the only backend shipped by the `[sync]` extra. (Earlier docs mentioned PyNaCl/argon2 backends; those were removed because the `[sync]` extra never declared them — the code now has a single, declared crypto path.)
 
 ```bash
-pip install mnemosyne-memory[sync]       # Includes PyNaCl
+pip install mnemosyne-memory[sync]       # Includes cryptography>=41.0
 pip install mnemosyne-memory[all]        # Includes everything
 ```
 
