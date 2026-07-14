@@ -28,9 +28,47 @@ new code uses the right store directly.
 import os
 import sqlite3
 import tempfile
+import math
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Optional
+
+
+# --- Input validation limits (B7) ---
+_MAX_SUBJECT_LEN = 256
+_MAX_PREDICATE_LEN = 256
+_MAX_OBJECT_LEN = 1_000_000
+_MIN_CONFIDENCE = 0.0
+_MAX_CONFIDENCE = 1.0
+
+
+def _clamp_confidence(value: float) -> float:
+    """Clamp a confidence value to a finite float in [0, 1] (B7)."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"confidence must be a number, got {value!r}")
+    if not math.isfinite(f):
+        raise ValueError(f"confidence must be finite, got {value!r}")
+    if f < _MIN_CONFIDENCE:
+        f = _MIN_CONFIDENCE
+    elif f > _MAX_CONFIDENCE:
+        f = _MAX_CONFIDENCE
+    return f
+
+
+def _validate_triple_fields(subject, predicate, object, confidence):
+    """Validate store inputs (B7). Raises ValueError on bad input."""
+    if not (subject and predicate and object):
+        raise ValueError("subject, predicate, and object are required")
+    for field, value, limit in (
+        ("subject", subject, _MAX_SUBJECT_LEN),
+        ("predicate", predicate, _MAX_PREDICATE_LEN),
+        ("object", object, _MAX_OBJECT_LEN),
+    ):
+        if len(str(value)) > limit:
+            raise ValueError(f"{field} exceeds max length {limit}")
+    return _clamp_confidence(confidence)
 
 LEGACY_DATA_DIR = Path.home() / ".hermes" / "mnemosyne" / "data"
 DEFAULT_DATA_DIR = Path(os.environ.get("MNEMOSYNE_DATA_DIR", LEGACY_DATA_DIR))
@@ -156,6 +194,9 @@ class TripleStore:
         """
         valid_from = valid_from or datetime.now().isoformat()[:10]
 
+        # B7: validate key/text columns and clamp confidence before any write.
+        confidence = _validate_triple_fields(subject, predicate, object, confidence)
+
         cursor = self.conn.cursor()
         # supersede flag gates the auto-close;
         # multi-valued predicates pass supersede=False to keep prior values open.
@@ -181,6 +222,9 @@ class TripleStore:
         Expire open triples WITHOUT replacing
         them. Closes all open triples for (subject, predicate), or only the one
         matching `object` when supplied. Returns the number of rows closed.
+
+        NOTE: `end` is a *soft* retirement (history preserved). For a physical,
+        irreversible deletion, use `purge` instead.
         """
         valid_until = valid_until or datetime.now().isoformat()[:10]
         conditions = ["subject = ?", "predicate = ?", "valid_until IS NULL"]
@@ -192,6 +236,35 @@ class TripleStore:
         cursor.execute(
             f"UPDATE triples SET valid_until = ? WHERE {' AND '.join(conditions)}",
             [valid_until, *params],
+        )
+        self.conn.commit()
+        return cursor.rowcount
+
+    def purge(self, subject: str = None, predicate: str = None,
+              object: str = None) -> int:
+        """Physically DELETE triples (HARD purge / right-to-be-forgotten).
+
+        Unlike ``end`` (soft, history-preserving), this removes the matching
+        rows entirely. At least one filter must be supplied so a bare ``purge()``
+        cannot wipe the whole table by accident.
+
+        Returns the number of rows physically deleted.
+        """
+        conditions = []
+        params: List = []
+        for col, val in (("subject", subject), ("predicate", predicate),
+                         ("object", object)):
+            if val is not None:
+                conditions.append(f"{col} = ?")
+                params.append(val)
+        if not conditions:
+            raise ValueError(
+                "purge requires at least one of subject/predicate/object"
+            )
+        cursor = self.conn.cursor()
+        cursor.execute(
+            f"DELETE FROM triples WHERE {' AND '.join(conditions)}",
+            params,
         )
         self.conn.commit()
         return cursor.rowcount
@@ -321,16 +394,37 @@ class TripleStore:
         store.add_many(memory_id, "fact", kept, source=source, confidence=confidence)
         return len(kept)
 
-    def export_all(self) -> List[Dict]:
-        """Export all triples to a list of dictionaries."""
+    def export_all(self, include_history: bool = False,
+                   redact: bool = False) -> List[Dict]:
+        """Export triples to a list of dictionaries.
+
+        By default only *current* (live) triples are exported
+        (``include_history=False``) — soft-expired rows (``valid_until`` set)
+        are excluded. Pass ``include_history=True`` to also export history.
+
+        When ``redact=True`` (B5), secret-like strings in ``object`` are
+        redacted before export — intended for sharing/diagnostics.
+        """
+        where = "" if include_history else "WHERE valid_until IS NULL"
         cursor = self.conn.cursor()
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT id, subject, predicate, object, valid_from, valid_until,
                    source, confidence, created_at
             FROM triples
+            {where}
             ORDER BY id
         """)
-        return [dict(row) for row in cursor.fetchall()]
+        rows = [dict(row) for row in cursor.fetchall()]
+        if redact:
+            try:
+                from mnemosyne.core.content_sanitizer import redact_secrets
+            except Exception:
+                redact_secrets = None
+            if redact_secrets is not None:
+                for r in rows:
+                    if r.get("object"):
+                        r["object"] = redact_secrets(str(r["object"]))
+        return rows
 
     def import_all(self, triples: List[Dict], force: bool = False) -> Dict:
         """Import triples from a list of dictionaries.

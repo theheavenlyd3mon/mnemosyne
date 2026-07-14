@@ -26,8 +26,46 @@ See:
 """
 
 import sqlite3
+import math
 from pathlib import Path
 from typing import List, Dict, Optional
+
+
+# --- Input validation limits (B7) ---
+_MAX_MEMORY_ID_LEN = 256
+_MAX_KIND_LEN = 128
+_MAX_VALUE_LEN = 1_000_000
+_MIN_CONFIDENCE = 0.0
+_MAX_CONFIDENCE = 1.0
+
+
+def _clamp_confidence(value: float) -> float:
+    """Clamp a confidence value to a finite float in [0, 1] (B7)."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"confidence must be a number, got {value!r}")
+    if not math.isfinite(f):
+        raise ValueError(f"confidence must be finite, got {value!r}")
+    if f < _MIN_CONFIDENCE:
+        f = _MIN_CONFIDENCE
+    elif f > _MAX_CONFIDENCE:
+        f = _MAX_CONFIDENCE
+    return f
+
+
+def _validate_annotation_fields(memory_id, kind, value, confidence):
+    """Validate store inputs (B7). Raises ValueError on bad input."""
+    if not (memory_id and kind and value):
+        raise ValueError("memory_id, kind, and value are required")
+    for field, val, limit in (
+        ("memory_id", memory_id, _MAX_MEMORY_ID_LEN),
+        ("kind", kind, _MAX_KIND_LEN),
+        ("value", value, _MAX_VALUE_LEN),
+    ):
+        if len(str(val)) > limit:
+            raise ValueError(f"{field} exceeds max length {limit}")
+    return _clamp_confidence(confidence)
 
 
 DEFAULT_DB = Path.home() / ".hermes" / "mnemosyne" / "data" / "triples.db"
@@ -217,7 +255,10 @@ class AnnotationStore:
 
         No invalidation of prior rows — multiple values for the same
         (memory_id, kind) coexist and are all returned by query methods.
+
+        B7: validates key/text columns and clamps confidence before write.
         """
+        confidence = _validate_annotation_fields(memory_id, kind, value, confidence)
         cursor = self.conn.cursor()
         cursor.execute(
             """
@@ -240,9 +281,19 @@ class AnnotationStore:
         """Batch-insert helper for multiple values under one (memory_id, kind).
 
         Returns the count of rows inserted. Skips empty / blank values silently.
+
+        B7: validates key columns and clamps confidence; per-value length
+        overflow raises ValueError rather than silently truncating.
         """
+        if not (memory_id and kind):
+            raise ValueError("memory_id and kind are required")
         if not values:
             return 0
+        confidence = _clamp_confidence(confidence)
+        if len(str(memory_id)) > _MAX_MEMORY_ID_LEN:
+            raise ValueError(f"memory_id exceeds max length {_MAX_MEMORY_ID_LEN}")
+        if len(str(kind)) > _MAX_KIND_LEN:
+            raise ValueError(f"kind exceeds max length {_MAX_KIND_LEN}")
 
         rows = [
             (memory_id, kind, v, source, confidence)
@@ -342,12 +393,47 @@ class AnnotationStore:
         )
         return [row["value"] for row in cursor.fetchall()]
 
+    def purge(self, memory_id: str = None, kind: str = None,
+              value: str = None) -> int:
+        """Physically DELETE annotations (HARD purge / right-to-be-forgotten).
+
+        Unlike the append-only design (which never invalidates), this removes
+        matching rows entirely. At least one filter must be supplied so a bare
+        ``purge()`` cannot wipe the whole table by accident.
+
+        Returns the number of rows physically deleted.
+        """
+        conditions = []
+        params: List = []
+        for col, val in (("memory_id", memory_id), ("kind", kind),
+                         ("value", value)):
+            if val is not None:
+                conditions.append(f"{col} = ?")
+                params.append(val)
+        if not conditions:
+            raise ValueError(
+                "purge requires at least one of memory_id/kind/value"
+            )
+        cursor = self.conn.cursor()
+        cursor.execute(
+            f"DELETE FROM annotations WHERE {' AND '.join(conditions)}",
+            params,
+        )
+        self.conn.commit()
+        return cursor.rowcount
+
     # ------------------------------------------------------------------
     # Export / import (parity with TripleStore)
     # ------------------------------------------------------------------
 
-    def export_all(self) -> List[Dict]:
-        """Export all rows as a list of dicts."""
+    def export_all(self, include_history: bool = False,
+                   redact: bool = False) -> List[Dict]:
+        """Export all rows as a list of dicts.
+
+        By default exports all rows (annotations have no soft-delete history),
+        but ``redact=True`` (B5) redacts secret-like strings in ``value`` before
+        export for safe sharing/diagnostics.
+        """
         cursor = self.conn.cursor()
         cursor.execute(
             """
@@ -356,7 +442,17 @@ class AnnotationStore:
             ORDER BY id
             """
         )
-        return [dict(row) for row in cursor.fetchall()]
+        rows = [dict(row) for row in cursor.fetchall()]
+        if redact:
+            try:
+                from mnemosyne.core.content_sanitizer import redact_secrets
+            except Exception:
+                redact_secrets = None
+            if redact_secrets is not None:
+                for r in rows:
+                    if r.get("value"):
+                        r["value"] = redact_secrets(str(r["value"]))
+        return rows
 
     def import_all(self, annotations: List[Dict], force: bool = False) -> Dict:
         """Import annotations from a list of dicts.

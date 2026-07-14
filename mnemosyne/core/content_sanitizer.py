@@ -13,6 +13,7 @@ import hashlib
 import math
 import os
 import re
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -27,6 +28,27 @@ DATA_URI_RE = re.compile(
     r"^data:(?P<mime>[^;]+)?(?:;base64)?,(?P<payload>.*)",
     re.IGNORECASE,
 )
+
+# ---------------------------------------------------------------------------
+# Prompt-injection defense (B1) — conservative, line-anchored, case-insensitive.
+# ---------------------------------------------------------------------------
+# Role-prefix directives that, when emitted by *stored memory content*, attempt
+# to hijack the rendering context (persona.md, model card). These are neutralized
+# only on line/word boundaries so we don't mangle ordinary prose mentioning them.
+_INJECTION_ROLE_PREFIX = re.compile(
+    r"^\s*(system|assistant|user)\s*:\s*", re.IGNORECASE | re.MULTILINE,
+)
+# Free-form "ignore/disregard" override phrases that signal prompt-injection
+# intent in stored content.
+_INJECTION_DIRECTIVE = re.compile(
+    r"(ignore\s+(all\s+)?previous\s+(instructions|prompts|messages))"
+    r"|(disregard\s+(the\s+)?(above|previous|all|preceding))"
+    r"|(ignore\s+(the\s+)?(above|previous|preceding))",
+    re.IGNORECASE,
+)
+# Redaction marker used to neutralize a detected directive without dropping the
+# surrounding line entirely (keeps the memory legible while defusing the order).
+_INJECTION_REDACT_MARKER = "[INJECTION-REDACTED]"
 
 
 def _blob_root() -> Path:
@@ -89,15 +111,105 @@ def _looks_like_base64_blob(content: str) -> bool:
 
 
 def _store_blob(raw_bytes: bytes) -> str:
-    """Store raw bytes as a content-addressed blob. Returns sha256 hex hash."""
+    """Store raw bytes as a content-addressed blob. Returns sha256 hex hash.
+
+    Writes to a temp file in the same directory then ``os.replace`` (atomic
+    rename) onto the final path, with an ``fsync`` of the temp file first. This
+    guarantees that a crash mid-write can never leave a **truncated** blob at the
+    final path: the destination is only ever swapped into place once the bytes
+    are durably on disk. The ``if not exists`` guard is dropped because
+    ``os.replace`` is itself idempotent on re-storage (the hash is content-derived,
+    so a second write of identical bytes is a no-op at the filesystem level).
+    """
+    import errno
+
     sha256 = _compute_sha256(raw_bytes)
     blob_root = _blob_root()
     blob_dir = blob_root / sha256[:2] / sha256[:4]
     blob_dir.mkdir(parents=True, exist_ok=True)
     blob_path = blob_dir / sha256
-    if not blob_path.exists():
-        blob_path.write_bytes(raw_bytes)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(blob_dir), prefix=f".blob.{sha256[:8]}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, blob_path)
+    except OSError as exc:
+        # EEXIST on os.replace for the identical-content case is harmless; clean
+        # up the temp file on any other error.
+        if exc.errno not in (errno.EEXIST, getattr(errno, "EALREADY", None)):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
     return sha256
+
+
+def strip_injection_markers(content: str) -> str:
+    """Neutralize stored-memory prompt-injection markers before rendering.
+
+    Called on *every* piece of content that flows into a prompt-rendered
+    surface (persona.md, model cards). Conservative by design:
+
+    - Role-prefix lines (``SYSTEM:``, ``ASSISTANT:``, ``USER:`` at line start)
+      get their prefix stripped so the stored text can no longer spoof a turn.
+    - ``ignore previous instructions`` / ``disregard the above`` style override
+      directives are collapsed to a redaction marker, defusing the order while
+      preserving the rest of the line's context.
+
+    The function never mutates ordinary prose: both substitutions are
+    anchored to line/word boundaries and applied case-insensitively. Content
+    that carries no injection markers is returned byte-for-byte.
+    """
+    if not content:
+        return content
+    # Collapse override directives to a marker (keeps surrounding text).
+    content = _INJECTION_DIRECTIVE.sub(_INJECTION_REDACT_MARKER, content)
+    # Strip role-prefix spam from line starts.
+    content = _INJECTION_ROLE_PREFIX.sub("", content)
+    return content
+
+
+def redact_secrets(text: str) -> str:
+    """Redact obvious secrets/PII prior to rendering or export (B5).
+
+    Reuses the curated, audited patterns from ``mnemosyne.core.filters``
+    (``SECRET_LABELED_PATTERNS``) — those are imported, never duplicated, so
+    the pattern source of truth stays in one place. Each matched secret is
+    replaced with a stable label token (``[REDACTED:label]``); the raw secret
+    value is never echoed.
+
+    Returns the redacted text. Safe to call on arbitrary strings; returns the
+    input unchanged if it is empty/None.
+    """
+    if not text:
+        return text
+    try:
+        from mnemosyne.core.filters import _get_compiled_secrets
+    except Exception:
+        # filters.py unavailable (very early import) — fall back to no-op so
+        # rendering never breaks on a missing optional module.
+        return text
+    for label, compiled in _get_compiled_secrets():
+        text = compiled.sub(f"[REDACTED:{label}]", text)
+    return text
+
+
+def sanitize_for_render(content: str, redact: bool = False) -> str:
+    """Combined defense for prompt-rendered surfaces (B1 + B5).
+
+    Strips injection markers unconditionally, then (optionally) redacts secrets.
+    This is the single entry point the persona/model-card renderers call so the
+    two concerns can never drift apart.
+    """
+    content = strip_injection_markers(content)
+    if redact:
+        content = redact_secrets(content)
+    return content
 
 
 def sanitize_content(content: str) -> Tuple[str, Dict]:

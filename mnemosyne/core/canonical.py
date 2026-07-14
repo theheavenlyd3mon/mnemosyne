@@ -56,9 +56,71 @@ authoritative slot here.
 
 import os
 import sqlite3
+import math
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Any
+
+
+# Prompt-render sanitization (B1/B5): strip stored-memory injection markers
+# and optionally redact secrets before content reaches model cards / exports.
+try:
+    from mnemosyne.core.content_sanitizer import sanitize_for_render, redact_secrets
+except Exception:  # pragma: no cover - keep store functional without sanitizer
+    def sanitize_for_render(content, redact=False):
+        return content
+    def redact_secrets(text):
+        return text
+
+
+# --- Input validation limits (B7) ---
+# Cap the character length of key/text columns to prevent unbounded storage
+# abuse and downstream rendering blowups. These are defense-in-depth bounds,
+# not semantic limits.
+_MAX_OWNER_ID_LEN = 256
+_MAX_CATEGORY_LEN = 256
+_MAX_NAME_LEN = 512
+_MAX_BODY_LEN = 1_000_000
+_MIN_CONFIDENCE = 0.0
+_MAX_CONFIDENCE = 1.0
+
+
+def _clamp_confidence(value: float) -> float:
+    """Clamp a confidence value to a finite float in [0, 1] (B7).
+
+    NaN / +Inf / -Inf are rejected (raise ValueError) — silently coercing
+    them to 0.0 would silently destroy the caller's intent. Genuinely
+    out-of-range finite values are clamped to the nearest bound.
+    """
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"confidence must be a number, got {value!r}")
+    if not math.isfinite(f):
+        raise ValueError(f"confidence must be finite, got {value!r}")
+    if f < _MIN_CONFIDENCE:
+        f = _MIN_CONFIDENCE
+    elif f > _MAX_CONFIDENCE:
+        f = _MAX_CONFIDENCE
+    return f
+
+
+def _validate_canonical_fields(owner_id, category, name, body, confidence):
+    """Validate store inputs (B7). Raises ValueError on bad input."""
+    if not (owner_id and category and name):
+        raise ValueError("owner_id, category, and name are required")
+    for field, value, limit in (
+        ("owner_id", owner_id, _MAX_OWNER_ID_LEN),
+        ("category", category, _MAX_CATEGORY_LEN),
+        ("name", name, _MAX_NAME_LEN),
+    ):
+        if len(str(value)) > limit:
+            raise ValueError(f"{field} exceeds max length {limit}")
+    if not body or not str(body).strip():
+        raise ValueError("body is required and cannot be blank")
+    if len(str(body)) > _MAX_BODY_LEN:
+        raise ValueError(f"body exceeds max length {_MAX_BODY_LEN}")
+    return _clamp_confidence(confidence)
 
 
 # Default DB location. Mirrors BeamMemory's default (the main mnemosyne.db) so a
@@ -213,14 +275,13 @@ class CanonicalStore:
         Returns the resulting current row as a dict, with an added
         ``status`` key: ``"created"``, ``"unchanged"``, or ``"updated"``.
 
-        Raises ``ValueError`` if owner_id / category / name / body is empty —
-        the slot key and value must all be non-blank for the uniqueness
-        guarantee to be meaningful.
+        Raises ``ValueError`` if owner_id / category / name / body is empty or
+        over-length — the slot key and value must all be non-blank for the
+        uniqueness guarantee to be meaningful, and confidence must be a finite
+        float in [0, 1] (B7).
         """
-        if not (owner_id and category and name):
-            raise ValueError("owner_id, category, and name are required")
-        if not body or not body.strip():
-            raise ValueError("body is required and cannot be blank")
+        # B7: validate key/text columns and clamp confidence before any write.
+        confidence = _validate_canonical_fields(owner_id, category, name, body, confidence)
 
         cursor = self.conn.cursor()
         # BEGIN IMMEDIATE so the read-current + supersede + insert sequence is
@@ -287,12 +348,15 @@ class CanonicalStore:
         return row
 
     def forget(self, owner_id: str, category: str, name: str) -> bool:
-        """Retire a canonical slot without replacing it.
+        """Retire a canonical slot without replacing it (SOFT delete).
 
         Stamps ``valid_until`` on the current row (preserving it as history),
         mirroring TripleStore.end() — there is then no current value for the
         slot. Returns True if a current row was retired, False if the slot was
         already empty. Auditable: nothing is deleted.
+
+        NOTE: ``forget`` is a *soft* retirement. For a physical, irreversible
+        deletion (right-to-be-forgotten), use ``purge`` instead.
         """
         cursor = self.conn.cursor()
         cursor.execute(
@@ -303,6 +367,44 @@ class CanonicalStore:
         )
         self.conn.commit()
         return cursor.rowcount > 0
+
+    def purge(
+        self,
+        owner_id: str,
+        category: Optional[str] = None,
+        name: Optional[str] = None,
+    ) -> int:
+        """Physically DELETE canonical rows (HARD purge / right-to-be-forgotten).
+
+        Unlike ``forget`` (soft, history-preserving), this removes the matching
+        rows from the table entirely — current AND history. Owner-scoped:
+        ``owner_id`` is always required and the deletion only affects that
+        owner's rows.
+
+        Filtering:
+          - ``category=None, name=None`` → purge every row for the owner.
+          - ``category`` set, ``name=None`` → purge every row in that category.
+          - ``category`` + ``name`` set → purge exactly that slot (all versions).
+
+        Returns the number of rows physically deleted.
+        """
+        if not owner_id:
+            raise ValueError("owner_id is required for purge")
+        conditions = ["owner_id = ?"]
+        params: List[Any] = [owner_id]
+        if category is not None:
+            conditions.append("category = ?")
+            params.append(category)
+        if name is not None:
+            conditions.append("name = ?")
+            params.append(name)
+        cursor = self.conn.cursor()
+        cursor.execute(
+            f"DELETE FROM canonical_facts WHERE {' AND '.join(conditions)}",
+            params,
+        )
+        self.conn.commit()
+        return cursor.rowcount
 
     # ------------------------------------------------------------------
     # Reads
@@ -380,6 +482,7 @@ class CanonicalStore:
         category: str,
         title: Optional[str] = None,
         names: Optional[List[str]] = None,
+        redact: bool = False,
     ) -> Dict:
         """Render current canonical slots as a compact model card.
 
@@ -387,6 +490,11 @@ class CanonicalStore:
         storage layer. It is useful for identity/user/project/workflow models
         that need one current value per slot, history through canonical
         supersession, and stable prompt-ready text.
+
+        Security (B1/B5): each slot ``body`` is sanitized through
+        ``sanitize_for_render`` before it enters the card text, and the
+        injection-stripped body is what is surfaced. When ``redact=True``,
+        secrets are additionally redacted (useful for sharing/diagnostics).
         """
         rows = self.list(owner_id, category)
         if names is not None:
@@ -399,6 +507,9 @@ class CanonicalStore:
         for row in rows:
             label = str(row.get("name") or "").replace("_", " ").strip().title()
             body = str(row.get("body") or "").strip()
+            # Render-time sanitization (B1/B5): strip injection markers, opt.
+            # redact secrets. The sanitized body is what gets rendered.
+            body = sanitize_for_render(body, redact=redact)
             if body:
                 lines.append(f"- {label}: {body}")
 
@@ -414,17 +525,43 @@ class CanonicalStore:
     # Export / import (parity with TripleStore / AnnotationStore)
     # ------------------------------------------------------------------
 
-    def export_all(self) -> List[Dict]:
-        """Export every row (current + history) as a list of dicts."""
+    def export_all(
+        self,
+        include_history: bool = False,
+        redact: bool = False,
+    ) -> List[Dict]:
+        """Export canonical rows as a list of dicts.
+
+        By default only *current* (live) rows are exported
+        (``include_history=False``) — soft-deleted (``valid_until`` set) rows
+        are excluded, so an export never silently ships audit history. Pass
+        ``include_history=True`` to also include superseded/forgotten rows.
+
+        When ``redact=True`` (B5), secret-like strings in ``body`` are redacted
+        before export — intended for sharing/diagnostics where the raw store
+        must not leak credentials.
+        """
+        if include_history:
+            where = ""
+            params: tuple = ()
+        else:
+            where = "WHERE valid_until IS NULL"
+            params = ()
         rows = self.conn.execute(
-            """
+            f"""
             SELECT id, owner_id, category, name, body, source, confidence,
                    version, valid_from, valid_until, created_at
             FROM canonical_facts
+            {where}
             ORDER BY id
             """
         ).fetchall()
-        return [dict(r) for r in rows]
+        out = [dict(r) for r in rows]
+        if redact:
+            for r in out:
+                if r.get("body"):
+                    r["body"] = redact_secrets(str(r["body"]))
+        return out
 
     def import_all(self, rows: List[Dict], force: bool = False) -> Dict:
         """Import canonical rows from a list of dicts.

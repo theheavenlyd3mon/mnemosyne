@@ -568,19 +568,60 @@ class PluginManager:
         for name in list(self._instances.keys()):
             self.unload_plugin(name)
 
-    def discover_plugins(self) -> List[str]:
+    def discover_plugins(self, allowlist: Optional[List[str]] = None) -> List[str]:
         """
         Discover and register plugins from the plugin directory.
 
         Scans ~/.hermes/mnemosyne/plugins/ for Python files and
         registers any MnemosynePlugin subclasses found.
 
+        Security (B6): external plugin files are arbitrary code that gets
+        exec'd. To prevent auto-execution of unvetted plugins, discovered
+        plugin *names* must pass an allowlist before they are registered:
+
+        - ``allowlist`` is a list of permitted plugin names. Only discovered
+          plugins whose resolved name is in the list are registered; the rest
+          are skipped and logged.
+        - ``allowlist=None`` (default) consults the ``plugins_enabled`` config
+          key (a list). If that key is unset, the safe default is to load
+          **NONE** of the discovered external plugins and warn — an operator
+          must explicitly opt in. (Built-in plugins are unaffected; they are
+          registered in ``__init__`` and never go through discovery.)
+
         Returns:
-            List of newly registered plugin names.
+            List of newly registered plugin names (always a subset of the
+            allowlist).
         """
         discovered: List[str] = []
         if not self._plugin_dir.exists():
             return discovered
+
+        # Resolve the effective allowlist (explicit arg > config key > empty).
+        if allowlist is None:
+            try:
+                from mnemosyne.core.config import get_config
+                cfg_val = get_config().get("plugins_enabled")
+            except Exception:
+                cfg_val = None
+            if cfg_val is None:
+                logger.warning(
+                    "Plugin discovery: no 'plugins_enabled' allowlist configured; "
+                    "refusing to auto-load any external plugins from %s. "
+                    "Set plugins_enabled: [...] in config to opt in.",
+                    self._plugin_dir,
+                )
+                return discovered
+            if isinstance(cfg_val, str):
+                cfg_val = [p.strip() for p in cfg_val.split(",") if p.strip()]
+            if not isinstance(cfg_val, (list, tuple)):
+                logger.warning(
+                    "Plugin discovery: 'plugins_enabled' is not a list/str; "
+                    "refusing to auto-load external plugins."
+                )
+                return discovered
+            allowlist = list(cfg_val)
+
+        allowlist_set = set(allowlist or [])
 
         for file_path in self._plugin_dir.glob("*.py"):
             if file_path.name.startswith("_"):
@@ -604,9 +645,17 @@ class PluginManager:
                         and not obj.__name__.startswith("_")
                     ):
                         plugin_name = getattr(obj, "name", None) or obj.__name__.lower()
+                        # B6: enforce allowlist before registering external code.
+                        if plugin_name not in allowlist_set:
+                            logger.warning(
+                                "Plugin '%s' from %s is not in the allowlist; skipping.",
+                                plugin_name, file_path,
+                            )
+                            continue
                         if plugin_name not in self._registry:
                             self.register_plugin(plugin_name, obj)
                             discovered.append(plugin_name)
+                            logger.info("Discovered + allowlisted plugin: %s", plugin_name)
             except Exception as exc:
                 logger.warning("Failed to load plugin from %s: %s", file_path, exc)
 

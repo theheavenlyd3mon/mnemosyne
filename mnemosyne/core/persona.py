@@ -24,6 +24,15 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
+# Prompt-render sanitization (B1/B5): strip stored-memory injection markers
+# and (optionally) redact secrets before content reaches persona.md / model cards.
+try:
+    from mnemosyne.core.content_sanitizer import sanitize_for_render
+except Exception:  # pragma: no cover - keep persona functional without the sanitizer
+    def sanitize_for_render(content, redact=False):
+        return content
+
+
 # Extraction rules -- NO LLM calls in default path.
 PROMOTION_SOURCES = frozenset({"preference", "persona", "stated"})
 MIN_IMPORTANCE_FOR_PROMOTION = 0.7
@@ -264,6 +273,13 @@ class PersonaTriggers:
         return datetime.utcnow().hour == self._daily_sync_hour
 
 
+# Trust tiers that must NEVER be rendered into a prompt surface (B1).
+# Content sourced from untrusted/external writes is quarantined: it is not
+# allowed to influence the generated persona.md / model card, because doing so
+# would let stored memory inject instructions into the agent's system context.
+_RENDER_UNTRUSTED_TIERS = frozenset({"untrusted", "external"})
+
+
 def render_persona_markdown(
     candidates: List[Dict[str, Any]],
     token_cap: int = DEFAULT_TOKEN_CAP,
@@ -271,13 +287,28 @@ def render_persona_markdown(
     """Render candidate list to Markdown. Sort: tier, importance, reinforcement.
 
     Token cap is approximate (counts words * 1.3 ~= tokens, conservative).
+
+    Security (B1): every candidate's ``content`` is sanitized through
+    ``sanitize_for_render`` to strip stored-memory prompt-injection markers,
+    and any candidate whose ``trust_tier`` is in ``_RENDER_UNTRUSTED_TIERS``
+    (e.g. ``untrusted``/``external``) is quarantined — it is skipped entirely
+    so untrusted content can never reach the rendered prompt surface.
     """
     if not candidates:
         return ""
     # Group by topic
     by_topic: Dict[str, List[Dict[str, Any]]] = {}
+    quarantined = 0
     for c in candidates:
+        # Quarantine untrusted/external tiers (B1).
+        tier = str(c.get("trust_tier", "") or "").strip().lower()
+        if tier in _RENDER_UNTRUSTED_TIERS:
+            quarantined += 1
+            continue
         by_topic.setdefault(c["topic"], []).append(c)
+    if not by_topic:
+        # Everything was quarantined; emit nothing rather than a dangling header.
+        return ""
     lines = ["# Persona", ""]
     # Topic sections sorted alphabetically for stable output
     for topic in sorted(by_topic.keys()):
@@ -288,7 +319,7 @@ def render_persona_markdown(
         lines.append("")
         for item in items:
             imp = item.get("importance", 0.5)
-            content = item["content"]
+            content = sanitize_for_render(str(item["content"] or ""))
             tag = ""
             if item.get("tier") == "permanent":
                 tag = " (permanent)"
@@ -320,7 +351,7 @@ def render_persona_markdown(
             items.sort(key=lambda x: -x["importance"])
             for item in items:
                 imp = item.get("importance", 0.5)
-                content = item["content"]
+                content = sanitize_for_render(str(item["content"] or ""))
                 section.append(f"- {content} [importance: {imp:.2f}]")
             section_text = "\n".join(section)
             new_approx = approx + int(len(section_text.split()) * 1.3)
@@ -330,6 +361,11 @@ def render_persona_markdown(
             truncated.append("")
             approx = new_approx
         out = "\n".join(truncated).rstrip() + "\n"
+    if quarantined:
+        logger.debug(
+            "render_persona_markdown: quarantined %d untrusted-tier candidate(s)",
+            quarantined,
+        )
     return out
 
 
@@ -338,7 +374,13 @@ def write_persona_file(
     persona_file: Path = DEFAULT_PERSONA_FILE,
     token_cap: int = DEFAULT_TOKEN_CAP,
 ) -> Path:
-    """Atomic write persona.md. Returns the path."""
+    """Atomic write persona.md. Returns the path.
+
+    The rendered content is regenerated from the *source candidate memory*
+    (re-sanitized on every write via ``render_persona_markdown``), never from
+    the on-disk ``persona.md`` — so a tampered/partial on-disk file can never
+    become a trusted prompt source (B1.4).
+    """
     persona_file = Path(persona_file)
     persona_file.parent.mkdir(parents=True, exist_ok=True)
     content = render_persona_markdown(candidates, token_cap=token_cap)
@@ -349,6 +391,8 @@ def write_persona_file(
     try:
         with os.fdopen(fd, "w") as f:
             f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, persona_file)
     except Exception:
         try:
