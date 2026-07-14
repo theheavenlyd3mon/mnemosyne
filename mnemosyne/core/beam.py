@@ -193,6 +193,14 @@ try:
 except ImportError:
     np = None
 
+# Module-level popcount lookup table, computed ONCE at import time.
+# Previously this was recomputed inside the per-candidate binary-vector
+# scoring loop (`np.array([bin(i).count('1') for i in range(256)])`),
+# which is pure waste on the hot recall path. Every CPU since 2008 has a
+# popcount instruction, but numpy has no portable one-liner here, so the
+# 256-entry table is the cheapest portable hamming-distance primitive.
+_POPCOUNT_TABLE = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint32) if np is not None else None
+
 from mnemosyne.core import embeddings as _embeddings
 from mnemosyne.core import plugins as _plugins
 
@@ -2668,6 +2676,86 @@ def _cyrillic_score(query: str, content: str, n: int = 3) -> float:
                 best = jacc
         total += best
     return total / len(q_words)
+
+
+def _reciprocal_rank_fusion(
+    ranked_lists: List[List[Dict[str, Any]]],
+    *,
+    k: int = 60,
+) -> Dict[str, float]:
+    """Reciprocal Rank Fusion over the vec/FTS ranked candidate lists.
+
+    Mirrors the polyphonic engine's RRF (k=60): position-based fusion
+    eliminates the scale-sensitivity of the linear path's weighted-score
+    SUM, where a 0..1 FTS score and a 0..1 (or 0..something) vector
+    score get added directly and one voice can swamp the other purely on
+    magnitude. RRF only cares about rank order, so vec and FTS contribute
+    equally regardless of their raw scales.
+
+    Args:
+        ranked_lists: each element is the per-voice list of result dicts
+            (already sorted best-first by that voice); merged on the "id" key.
+        k: RRF constant (60 == polyphonic engine for parity).
+
+    Returns:
+        dict {memory_id: rrf_score} summed across voices.
+    """
+    fused: Dict[str, float] = {}
+    for ranked in ranked_lists:
+        if not ranked:
+            continue
+        for rank, r in enumerate(ranked, start=1):
+            mid = r.get("id")
+            if mid is None:
+                continue
+            fused[mid] = fused.get(mid, 0.0) + 1.0 / (k + rank)
+    return fused
+
+
+def _near_dup_dedup(
+    results: List[Dict[str, Any]],
+    *,
+    threshold: float = 0.9,
+    ngram: int = 5,
+) -> List[Dict[str, Any]]:
+    """Drop near-identical candidates that surface as separate rows.
+
+    Two distinct stored memories with near-duplicate text both rank when a
+    query matches both; this collapses them to the higher-scored kept one.
+    Cheap post-rank pass using character n-gram Jaccard (reuses the
+    existing ``_ngrams`` helper at beam.py:~2620). Higher-scored rows
+    are kept first; a later row is dropped if its content is within
+    ``threshold`` Jaccard of an already-kept higher-scored row.
+
+    Returns:
+        A new (possibly shorter) list, order otherwise preserved.
+    """
+    if len(results) < 2 or threshold <= 0.0:
+        return results
+    kept: List[Dict[str, Any]] = []
+    kept_shingles: List[Set[str]] = []
+    for r in results:
+        content = r.get("content") or ""
+        if not content:
+            kept.append(r)
+            kept_shingles.append(set())
+            continue
+        sh = _ngrams(content.lower(), ngram)
+        is_dup = False
+        for ks in kept_shingles:
+            if not ks:
+                continue
+            union = sh | ks
+            if not union:
+                continue
+            if len(sh & ks) / len(union) > threshold:
+                is_dup = True
+                break
+        if is_dup:
+            continue
+        kept.append(r)
+        kept_shingles.append(sh)
+    return kept
 
 
 def _cyrillic_like_search(
@@ -6084,6 +6172,62 @@ class BeamMemory:
         # /review caught the pre-filter recording as misleading --
         # rows that pass FTS but get dropped by wm_where/em_where
         # (session/channel/date) inflated the counter.
+
+        # ---- PHASE 5 BONUS HOIST (perf) ----
+        # The graph_bonus / fact_bonus scoring below used to issue a
+        # per-candidate query inside the loop:
+        #   SELECT COUNT(*) FROM graph_edges
+        #     WHERE source LIKE '%<id>%' OR target LIKE '%<id>%'
+        # The leading-wildcard LIKE cannot use idx_edges_source/target,
+        # so this was a per-candidate FULL TABLE SCAN -- directly
+        # contradicting the 'sub-millisecond recall' claim. The fact
+        # path was the same (one SELECT per candidate on `facts`).
+        # We instead batch ALL candidate IDs into ONE indexed query
+        # (source = ? OR target = ? on the indexed columns, plus
+        # source_msg_id = ? for facts) before the loop, then fold the
+        # results into O(1) dict lookups used by the main + fallback
+        # scoring paths. `memory_id` values are exactly the stored
+        # source/target/source_msg_id, so equality (not LIKE) hits the
+        # index.
+        _graph_edge_counts: Dict[str, int] = {}
+        _fact_match_counts: Dict[str, List[Set[str]]] = {}
+        _fact_query_word_set: Set[str] = {
+            w for w in query.lower().split() if len(w) > 2
+        }
+        if episodic_rowids and self.episodic_graph is not None:
+            _cand_ids = [str(rid) for rid in episodic_rowids]
+            _ph = ",".join("?" * len(_cand_ids))
+            try:
+                _ge_rows = self.conn.execute(
+                    f"SELECT source, target FROM graph_edges "
+                    f"WHERE source IN ({_ph}) OR target IN ({_ph})",
+                    (*_cand_ids, *_cand_ids),
+                ).fetchall()
+                for _r in _ge_rows:
+                    _s = _r["source"]; _t = _r["target"]
+                    _graph_edge_counts[_s] = _graph_edge_counts.get(_s, 0) + 1
+                    if _t != _s:
+                        _graph_edge_counts[_t] = _graph_edge_counts.get(_t, 0) + 1
+            except Exception:
+                logger.info("graph edge batch query failed", exc_info=True)
+            try:
+                _f_rows = self.conn.execute(
+                    f"SELECT source_msg_id, subject, predicate, object "
+                    f"FROM facts WHERE source_msg_id IN ({_ph})",
+                    _cand_ids,
+                ).fetchall()
+                for _r in _f_rows:
+                    _mid = _r["source_msg_id"]
+                    if not _mid:
+                        continue
+                    _tokens = {
+                        t.lower() for t in
+                        (f"{_r['subject']} {_r['predicate']} {_r['object']}").split()
+                        if len(t) > 2
+                    }
+                    _fact_match_counts.setdefault(_mid, []).append(_tokens)
+            except Exception:
+                logger.info("fact batch query failed", exc_info=True)
         
         # Build temporal filter for episodic memory
         em_where_clauses = [
@@ -6174,27 +6318,27 @@ class BeamMemory:
                 continue
             if self.episodic_graph is not None and not _env_disabled("MNEMOSYNE_GRAPH_BONUS"):
                 try:
-                    # Count graph edges for this memory (well-connected = more relevant)
-                    cursor2 = self.conn.cursor()
-                    cursor2.execute(
-                        "SELECT COUNT(*) FROM graph_edges WHERE source LIKE ? OR target LIKE ?",
-                        (f"%{memory_id}%", f"%{memory_id}%"))
-                    edge_count = cursor2.fetchone()[0]
+                    # Count graph edges for this memory (well-connected = more relevant).
+                    # The candidate IDs were batched into one indexed IN(...) query
+                    # (see the pre-loop _graph_edge_counts / _fact_match_counts
+                    # hoists) so this is an O(1) dict lookup on an indexed result
+                    # set -- no per-candidate full-table LIKE scan.
+                    edge_count = _graph_edge_counts.get(memory_id, 0)
                     graph_bonus = min(edge_count * 0.02, 0.08)
                 except Exception:
                     logger.info("Regex extraction failed, skipping", exc_info=True)
             if self.episodic_graph is not None and not _env_disabled("MNEMOSYNE_FACT_BONUS"):
                 try:
-                    # Check if facts from graph match query terms via set-overlap
-                    cursor2 = self.conn.cursor()
-                    cursor2.execute(
-                        "SELECT subject, predicate, object FROM facts WHERE source_msg_id = ?",
-                        (memory_id,))
-                    query_word_set = {w for w in query.lower().split() if len(w) > 2}
+                    # Fact voice: match query terms against the facts whose
+                    # source_msg_id == this memory id. The fact rows were
+                    # batched in one indexed query below and grouped by
+                    # source_msg_id, so this is a dict lookup, not a
+                    # per-candidate round trip.
+                    q_word_set = _fact_query_word_set
+                    fact_tokens_by_mid = _fact_match_counts
                     match_count = 0
-                    for frow in cursor2.fetchall():
-                        fact_tokens = {t.lower() for t in (f"{frow['subject']} {frow['predicate']} {frow['object']}").split() if len(t) > 2}
-                        if query_word_set & fact_tokens:
+                    for ftok in fact_tokens_by_mid.get(memory_id, ()):
+                        if q_word_set & ftok:
                             match_count += 1
                     fact_bonus = min(match_count * 0.04, 0.1)
                 except Exception:
@@ -6204,12 +6348,14 @@ class BeamMemory:
             # scale (1033 entries); clustering concern was for small synthetic sets.
             if query_bv is not None and bv is not None and not _env_disabled("MNEMOSYNE_BINARY_BONUS"):
                 try:
-                    # Compute hamming distance via XOR + popcount
+                    # Compute hamming distance via XOR + popcount. `_POPCOUNT_TABLE`
+                    # is hoisted to module level (computed once), so this is a
+                    # cheap table lookup per byte instead of recomputing
+                    # [bin(i).count('1') for i in range(256)] for every candidate.
                     q_arr = np.frombuffer(query_bv, dtype=np.uint8)
                     m_arr = np.frombuffer(bv, dtype=np.uint8)
                     xor_arr = np.bitwise_xor(q_arr, m_arr)
-                    popcount_table = np.array([bin(i).count('1') for i in range(256)], dtype=np.uint32)
-                    h_dist = int(np.sum(popcount_table[xor_arr]))
+                    h_dist = int(np.sum(_POPCOUNT_TABLE[xor_arr]))
                     # Sigmoid: max bonus at distance=0, bonus ~0 at distance=EMBEDDING_DIM
                     # Use tanh for smooth falloff; bonus range [0, 0.08]
                     normalized_dist = h_dist / EMBEDDING_DIM  # 0.0 (identical) to 1.0 (opposite)
@@ -6304,30 +6450,17 @@ class BeamMemory:
                     graph_b = 0.0
                     fact_b = 0.0
                     binary_b = 0.0
+                    # Gated by the same toggles as the main loop above.
+                    # Uses the same batched, indexed lookups (no per-candidate
+                    # full-table LIKE scan).
                     if not _env_disabled("MNEMOSYNE_GRAPH_BONUS"):
-                        try:
-                            cursor2 = self.conn.cursor()
-                            cursor2.execute(
-                                "SELECT COUNT(*) FROM graph_edges WHERE source LIKE ? OR target LIKE ?",
-                                (f"%{row['id']}%", f"%{row['id']}%"))
-                            graph_b = min(cursor2.fetchone()[0] * 0.02, 0.08)
-                        except Exception:
-                            logger.info("Regex extraction failed, skipping", exc_info=True)
+                        graph_b = min(_graph_edge_counts.get(row["id"], 0) * 0.02, 0.08)
                     if not _env_disabled("MNEMOSYNE_FACT_BONUS"):
-                        try:
-                            cursor2 = self.conn.cursor()
-                            cursor2.execute(
-                                "SELECT subject, predicate, object FROM facts WHERE source_msg_id = ?",
-                                (row["id"],))
-                            q_word_set = {w for w in query.lower().split() if len(w) > 2}
-                            mc = 0
-                            for frow in cursor2.fetchall():
-                                f_tokens = {t.lower() for t in (f"{frow['subject']} {frow['predicate']} {frow['object']}").split() if len(t) > 2}
-                                if q_word_set & f_tokens:
-                                    mc += 1
-                            fact_b = min(mc * 0.04, 0.1)
-                        except Exception:
-                            logger.info("Regex extraction failed, skipping", exc_info=True)
+                        mc = 0
+                        for ftok in _fact_match_counts.get(row["id"], ()):
+                            if _fact_query_word_set & ftok:
+                                mc += 1
+                        fact_b = min(mc * 0.04, 0.1)
                     # Binary vector bonus disabled (same reason as main path -- ITS clustering)
                     binary_b = 0.0
                     score += graph_b + fact_b + binary_b
@@ -6444,6 +6577,53 @@ class BeamMemory:
             })
 
         results.sort(key=lambda x: x["score"], reverse=True)
+
+        # --- RRF FUSION PARITY (opt-in, A/B via env) ---
+        # The default linear path combines vec/FTS by a weighted SUM of
+        # their raw scores (scale-sensitive: a 0..1 vec score and a
+        # 0..1 FTS score add directly, so one voice can dominate purely
+        # by magnitude). The polyphonic engine already fuses its voices
+        # with Reciprocal Rank Fusion (k=60). This flag brings the
+        # linear path to the SAME fusion math so the two arms are
+        # comparable under RecallDiagnostics. Pure arithmetic, zero deps.
+        if (os.environ.get("MNEMOSYNE_RRF_FUSION", "0") == "1"
+                and vec_results and fts_results):
+            _vec_ranked = [
+                {"id": mid} for mid, _ in
+                sorted(vec_results.items(), key=lambda kv: kv[1], reverse=True)
+            ]
+            _fts_ranked = [
+                {"id": mid} for mid, _ in
+                sorted(fts_results.items(), key=lambda kv: kv[1], reverse=True)
+            ]
+            _rrf = _reciprocal_rank_fusion([_vec_ranked, _fts_ranked], k=60)
+            # Re-score: replace the hybrid SUM with the RRF score, keeping
+            # the per-signal fields for provenance/diagnostics.
+            for r in results:
+                _fid = r.get("id")
+                if _fid in _rrf:
+                    r["rrf_score"] = round(_rrf[_fid], 6)
+                    r["score"] = r["rrf_score"]
+            results.sort(key=lambda x: x["score"], reverse=True)
+
+        # --- NEAR-DUP DEDUP (opt-in, gated on enhanced recall flag) ---
+        # Two near-identical stored memories both surface when a query
+        # matches both; collapse to the higher-scored kept one. Cheap
+        # post-rank n-gram Jaccard pass (uses existing _ngrams helper).
+        _near_dup_dropped = 0
+        if os.environ.get("MNEMOSYNE_ENHANCED_RECALL", "0") == "1":
+            _before = len(results)
+            results = _near_dup_dedup(results, threshold=0.9, ngram=5)
+            _near_dup_dropped = _before - len(results)
+            if _explain_trace is not None and _near_dup_dropped:
+                _explain_trace.add_stage(
+                    "near_dup_dedup",
+                    raw_count=_before,
+                    after_filter_count=_before,
+                    kept_count=len(results),
+                    fallback_used=False,
+                )
+
         # E3.a.3: collapse (episodic_summary, working_memory_source)
         # duplicates before top-K truncation and recall_count attribution.
         # Post-E3 additive sleep leaves originals alongside summaries, so
@@ -6690,13 +6870,30 @@ class BeamMemory:
         if use_synonyms and expand_query is not None:
             expanded_query = expand_query(query)
 
-        # 3. Query cache check (Tier 1-4)
+        # 3. Query cache check (single in-memory tier)
         cached = None
         if use_cache and QueryCache is not None:
             if not hasattr(self, '_query_cache'):
                 cache_db = self.db_path.parent / "query_cache.db"
                 self._query_cache = QueryCache(db_path=cache_db)
-            cached = self._query_cache.get(original_query)
+            # Key MUST include the recall filters (author_id, from_date,
+            # memory_type, etc.) -- cross-filter calls with the same
+            # original_query would otherwise bleed results between
+            # different filter scopes. Filters arrive via **kwargs and are
+            # forwarded to recall(); inspect them there for the cache key.
+            cache_key = QueryCache.make_key(
+                original_query,
+                author_id=kwargs.get("author_id"),
+                from_date=kwargs.get("from_date"),
+                to_date=kwargs.get("to_date"),
+                source=kwargs.get("source"),
+                topic=kwargs.get("topic"),
+                veracity=kwargs.get("veracity"),
+                memory_type=kwargs.get("memory_type"),
+                author_type=kwargs.get("author_type"),
+                channel_id=kwargs.get("channel_id"),
+            )
+            cached = self._query_cache.get(cache_key)
 
         if cached is not None:
             return cached[:top_k]
@@ -6786,9 +6983,21 @@ class BeamMemory:
             except Exception:
                 logger.info("Regex extraction failed, skipping", exc_info=True)
 
-        # 9. Cache results
+        # 9. Cache results (single in-memory tier, filter-aware key)
         if use_cache and hasattr(self, '_query_cache') and self._query_cache is not None:
-            self._query_cache.put(original_query, results)
+            cache_key = QueryCache.make_key(
+                original_query,
+                author_id=kwargs.get("author_id"),
+                from_date=kwargs.get("from_date"),
+                to_date=kwargs.get("to_date"),
+                source=kwargs.get("source"),
+                topic=kwargs.get("topic"),
+                veracity=kwargs.get("veracity"),
+                memory_type=kwargs.get("memory_type"),
+                author_type=kwargs.get("author_type"),
+                channel_id=kwargs.get("channel_id"),
+            )
+            self._query_cache.put(cache_key, results)
 
         return results
 

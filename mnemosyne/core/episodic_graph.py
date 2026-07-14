@@ -207,18 +207,17 @@ class EpisodicGraph:
         )
     
     def _extract_participants(self, content: str) -> List[str]:
-        """Extract participant names and pronouns."""
-        # Common name patterns
+        """Extract participant names (capitalized) from content.
+
+        Pronouns are deliberately excluded: they are not stable participant
+        identities and only add noise to the graph node set.
+        """
+        # Common name patterns (capitalized first/last name)
         name_pattern = r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b"
         names = re.findall(name_pattern, content)
-        
-        # Pronouns
-        pronoun_pattern = r"\b(I|you|we|they|he|she|it|me|us|them|him|her)\b"
-        pronouns = re.findall(pronoun_pattern, content, re.IGNORECASE)
-        
-        # Combine and deduplicate
-        participants = list(set(names + pronouns))
-        return participants[:5]  # Cap at 5
+        # Deduplicate, cap at 5
+        participants = list(dict.fromkeys(names))
+        return participants[:5]
     
     def _extract_temporal_scope(self, content: str) -> Optional[str]:
         """Extract temporal references."""

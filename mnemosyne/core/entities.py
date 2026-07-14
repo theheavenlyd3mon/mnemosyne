@@ -234,16 +234,3 @@ def find_similar_entities(entity: str, known_entities: List[str], threshold: flo
 
     matches.sort(key=lambda x: x[1], reverse=True)
     return matches
-
-
-def entity_extraction_performance(text: str, iterations: int = 1000) -> float:
-    """
-    Measure entity extraction performance.
-    Returns average time per extraction in milliseconds.
-    """
-    import time
-    start = time.perf_counter()
-    for _ in range(iterations):
-        extract_entities_regex(text)
-    elapsed = time.perf_counter() - start
-    return (elapsed / iterations) * 1000

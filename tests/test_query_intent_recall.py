@@ -28,6 +28,31 @@ def test_query_intent_classification_and_weight_adjustment():
     assert pref_i > 0.2
 
 
+def test_query_intent_entity_classification_proper_names():
+    from mnemosyne.core.query_intent import classify_intent
+
+    # Proper names must now be captured as 'entity' after the [a-zA-Z]+
+    # broadening. These previously fell through to 'general'.
+    assert classify_intent("what does Denis prefer").category == "entity"
+    assert classify_intent("about Alex").category == "entity"
+    assert classify_intent("what does John like").category == "entity"
+
+    # "who is <Name>" matches BOTH the factual and entity patterns; the
+    # classification may resolve to either (factual wins on the equal-score
+    # tie-break by pattern order). Both are acceptable — what matters is it
+    # no longer silently drops to 'general'.
+    assert classify_intent("who is Sarah").category in ("factual", "entity")
+
+
+def test_query_intent_classification_is_case_insensitive():
+    from mnemosyne.core.query_intent import classify_intent
+
+    # Mixed-case vs lower-case must yield the same intent.
+    assert classify_intent("What Does Denis Prefer").category == "entity"
+    assert classify_intent("About Alex").category == "entity"
+    assert classify_intent("WHO IS Sarah").category in ("factual", "entity")
+
+
 def test_recall_works_with_query_intent_enabled_and_disabled(monkeypatch):
     from mnemosyne.core.beam import BeamMemory
 

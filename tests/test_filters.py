@@ -14,7 +14,6 @@ import pytest
 
 from mnemosyne.core.filters import (
     DEFAULT_NOISE_PATTERNS,
-    SECRET_PATTERNS,
     WriteDecision,
     classify_memory_write,
     detect_secrets,

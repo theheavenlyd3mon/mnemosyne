@@ -62,8 +62,13 @@ INTENT_PATTERNS = [
     # ENTITY — seeking info about a person/place/thing
     ("entity", [
         r"\b(tell\s+me\s+about|what\s+do\s+you\s+know\s+about)\b",
-        r"\b(who\s+is|what\s+does)\s+[a-z]+\b",
-        r"\b(about|regarding|concerning)\s+[a-z]+\b",
+        # Name capture must be case-INSENSITIVE: classify_intent lowers the
+        # query at the top (query_lower), but the previous class [a-z]+ only
+        # matched lowercase chars, so "what does Denis prefer" never hit.
+        # [a-zA-Z]+ (or rely on the already-lowered input) catches proper
+        # names. We keep the class explicit for clarity.
+        r"\b(who\s+is|what\s+does)\s+[a-zA-Z]+",
+        r"\b(about|regarding|concerning)\s+[a-zA-Z]+",
     ]),
     
     # PREFERENCE — likes, dislikes, preferences

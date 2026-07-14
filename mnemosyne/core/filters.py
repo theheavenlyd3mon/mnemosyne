@@ -74,25 +74,9 @@ DEFAULT_NOISE_PATTERNS: List[str] = [
     r"^(ok|done|yes|no|sure|thanks|got it)\.?$",
 ]
 
-# Secret patterns — API keys, tokens, passwords, private keys.
-# Each entry is a (label, regex) pair so labels stay attached to their
-# pattern regardless of ordering — avoids the parallel-list desync bug.
-SECRET_PATTERNS: List[str] = [
-    r"(?:sk|pk|rk)-[a-zA-Z0-9]{20,}",  # OpenAI-style
-    r"AKIA[0-9A-Z]{16}",  # AWS access key
-    r"gh[pousr]_[A-Za-z0-9]{36}",  # GitHub token
-    r"xox[baprs]-[A-Za-z0-9-]+",  # Slack token
-    r"AIza[0-9A-Za-z_\-]{35}",  # Google API key
-    r"eyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+",  # JWT
-    r"(?i)(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)"
-    r"\s*[=:]\s*['\"]?[^\s'\"<>{}]{8,}",  # generic assignment
-    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----",
-    r"(?:postgres|mysql|mongodb|redis)://[^:]+:[^@]+@",
-    r"(?i)^\s*(?:DB_PASS|SECRET_KEY|AUTH_TOKEN|API_SECRET)\s*=",
-]
-
 # Paired (label, regex) structure — the single source of truth.
 SECRET_LABELED_PATTERNS: List[tuple] = [
+
     ("api_key_prefix", r"(?:sk|pk|rk)-[a-zA-Z0-9]{20,}"),
     ("aws_access_key", r"AKIA[0-9A-Z]{16}"),
     ("github_token", r"gh[pousr]_[A-Za-z0-9]{36}"),

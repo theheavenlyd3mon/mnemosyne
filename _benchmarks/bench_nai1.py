@@ -7,7 +7,7 @@ ingests it with and without normalization, and measures coverage delta.
 import json, time
 from pathlib import Path
 from mnemosyne.core.beam import BeamMemory
-from mnemosyne.core.chat_normalize import normalize_chat, extraction_rate
+from chat_normalize import normalize_chat, extraction_rate
 
 # ── Same factual content as bench_nai0, but in messy chat form ──
 
