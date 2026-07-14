@@ -40,17 +40,18 @@ except ImportError:
     MemoryType = None
 
 # Binary vector compression (Phase 2 -- Moorcheh ITS)
+# Only the standalone binarizer helper survives; the BinaryVectorStore /
+# FastBinarySearch / hamming_distance code paths were removed (they were
+# dead — production reads sqlite-vec memory_embeddings, never the
+# standalone binary_vectors table).
 try:
     from mnemosyne.core.binary_vectors import (
-        BinaryVectorStore,
         maximally_informative_binarization as _mib,
-        hamming_distance as _hamming,
         EMBEDDING_DIM,
         BYTES_PER_VECTOR,
     )
 except ImportError:
     _mib = None
-    _hamming = None
 
 # Episodic graph + veracity consolidation (Phases 3-4)
 try:

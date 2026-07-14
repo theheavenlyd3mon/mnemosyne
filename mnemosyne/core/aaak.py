@@ -89,9 +89,7 @@ STRUCTURAL_REPLACEMENTS: List[Tuple[str, str]] = [
     (" from ", "<-"),
 ]
 
-# Reverse maps for decode
-REV_CATEGORY = {v: k for k, v in CATEGORY_MAP.items()}
-REV_PHRASE = {v: k for k, v in PHRASE_MAP.items()}
+# --- (no reverse maps: encode() is lossy compression, there is no decode()) ---
 
 
 def _apply_category_prefixes(text: str) -> str:

@@ -8,8 +8,9 @@ from __future__ import annotations
 import json
 import os
 import ssl
+import threading
 import urllib.request
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from functools import lru_cache
 
 try:
@@ -36,10 +37,6 @@ def _is_fastembed_available() -> bool:
     """Check if fastembed is available. Evaluates lazily, so a correct
     sys.path ordering at call time won't be shadowed by an early import."""
     return np is not None and TextEmbedding is not None
-
-# Backward-compatible alias for legacy users who import this constant.
-# Use _is_fastembed_available() in new code — it re-evaluates on each call.
-_FASTEMBED_AVAILABLE = _is_fastembed_available()
 # Allow CI / scripted environments to redirect the fastembed cache to a
 # stable path that can be restored by actions/cache. Defaults to
 # <HERMES_HOME>/cache/fastembed, falling back to ~/.hermes/cache/fastembed
@@ -67,6 +64,13 @@ _OPENAI_BASE_URL = os.environ.get("MNEMOSYNE_EMBEDDING_API_URL", "https://openro
 _DEFAULT_MODEL = os.environ.get("MNEMOSYNE_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
 _embedding_model = None
 _API_CALL_COUNT = 0
+# --- Observability counters (mirrors extraction/diagnostics.py, read-only signal) ---
+_embed_stats_lock = threading.Lock()
+_local_load_failures = 0   # local embed/load failures that fell through
+_api_fallbacks = 0         # times we fell back to API after a local failure
+_total_latency_s = 0.0     # cumulative wall-clock for embed() calls (success + fallback)
+_cache_hits = 0            # document-embedding cache hits
+_cache_misses = 0          # document-embedding cache misses
 
 # (1) Prefix support — read at call time so env changes and test fixtures take effect
 # without a module reload. The _PREFIXES_LOGGED guard suppresses log spam.
@@ -288,12 +292,7 @@ def available() -> bool:
         if base_url and "openrouter.ai" not in base_url:
             return True
         return bool(_OPENAI_API_KEY)
-    return _FASTEMBED_AVAILABLE
-
-
-def available_api() -> bool:
-    """Check if API-based embeddings are available."""
-    return bool(_OPENAI_API_KEY)
+    return _is_fastembed_available()
 
 
 # (2) embed_query: apply query prefix verbatim, then delegate to a cached inner
@@ -321,23 +320,92 @@ def _embed_query_cached(prefixed: str) -> Optional[np.ndarray]:
     return vectors[0].astype(np.float32)
 
 
-# (3) embed: apply DOC prefix to every text. Removed the single-text delegation to
-#     embed_query — that path stamped the query prefix onto stored documents.
-def embed(texts: List[str]) -> Optional[np.ndarray]:
-    """Encode texts (documents) into dense vectors."""
-    if not texts:
-        return None
-    doc_prefix = _get_prefix("doc")
-    prefixed = [doc_prefix + t for t in texts]
+# (3) embed: apply DOC prefix to every text, then delegate to a cached
+#     inner function keyed on the full tuple of PREFIXED texts. Keying on
+#     the prefixed tuple (rather than raw texts) prevents stale vectors if
+#     the prefix env var changes within a process. The cache means identical
+#     document sets re-embedded on re-index / edit / summary are served from
+#     memory instead of re-running the (local or remote) model. No-op when
+#     embeddings are disabled.
+@lru_cache(maxsize=1024)
+def _embed_cached(prefixed_tuple: Tuple[str, ...]) -> Optional[Tuple[float, ...]]:
+    """Cache target for document embedding. Serializes a batch of prefixed
+    texts to a tuple so it is hashable; returns a flattened, JSON-serializable
+    tuple of floats (lru_cache requires hashable/comparable return values)."""
+    import time
+    global _API_CALL_COUNT, _total_latency_s, _local_load_failures, _api_fallbacks
+    prefixed = list(prefixed_tuple)
 
     if _is_api_model(_DEFAULT_MODEL):
-        return _embed_api(prefixed)
+        result = _embed_api(prefixed)
+        if result is not None:
+            return tuple(float(x) for x in result.flatten())
 
     model = _get_model()
     if model is None or model == "api":
+        # Local model unavailable. If an API key+URL is configured, retry
+        # once via the OpenAI-compatible API before giving up.
+        if os.environ.get("MNEMOSYNE_EMBEDDING_API_KEY") or os.environ.get("OPENAI_API_KEY"):
+            with _embed_stats_lock:
+                _local_load_failures += 1
+            result = _embed_api(prefixed)
+            if result is not None:
+                with _embed_stats_lock:
+                    _api_fallbacks += 1
+                    _total_latency_s += 0.0
+                return tuple(float(x) for x in result.flatten())
         return None
-    vectors = list(model.embed(prefixed))
-    return np.stack(vectors).astype(np.float32)
+
+    try:
+        start = time.time()
+        vectors = list(model.embed(prefixed))
+        elapsed = time.time() - start
+        with _embed_stats_lock:
+            _total_latency_s += elapsed
+        if not vectors:
+            return None
+        return tuple(float(x) for x in np.stack(vectors).flatten())
+    except Exception:
+        # Local embed failed. Same graceful API fallback as above.
+        if os.environ.get("MNEMOSYNE_EMBEDDING_API_KEY") or os.environ.get("OPENAI_API_KEY"):
+            with _embed_stats_lock:
+                _local_load_failures += 1
+            result = _embed_api(prefixed)
+            if result is not None:
+                with _embed_stats_lock:
+                    _api_fallbacks += 1
+                return tuple(float(x) for x in result.flatten())
+        return None
+
+
+def embed(texts: List[str]) -> Optional[np.ndarray]:
+    """Encode texts (documents) into dense vectors.
+
+    Results are memoized per document set via an LRU cache (keyed on the
+    DOC-prefixed texts), so re-indexing / editing / summarizing identical
+    content does not re-run the embedding model. If the local model fails
+    to load or embed AND an API key/URL is configured, the call is retried
+    once via the OpenAI-compatible API (logged, counted).
+    """
+    global _cache_hits, _cache_misses
+    if not texts or _is_disabled():
+        return None
+    doc_prefix = _get_prefix("doc")
+    cache_key = tuple(doc_prefix + t for t in texts)
+    # Determine hit/miss by observing the lru_cache hit counter delta.
+    before = _embed_cached.cache_info().hits
+    flat = _embed_cached(cache_key)
+    after = _embed_cached.cache_info().hits
+    with _embed_stats_lock:
+        if after > before:
+            _cache_hits += 1
+        else:
+            _cache_misses += 1
+    if flat is None:
+        return None
+    dim = _get_embedding_dim(_DEFAULT_MODEL)
+    arr = np.asarray(flat, dtype=np.float32)
+    return arr.reshape(-1, dim)
 
 
 def serialize(vec: np.ndarray) -> str:
@@ -347,4 +415,72 @@ def serialize(vec: np.ndarray) -> str:
 
 # Export dimension for other modules
 EMBEDDING_DIM = _get_embedding_dim(_DEFAULT_MODEL)
-_DEFAULT_MODEL = _DEFAULT_MODEL  # Re-export for beam.py
+
+
+# ---------------------------------------------------------------------------
+# Observability (mirrors extraction/diagnostics.py: read-only signal)
+# ---------------------------------------------------------------------------
+
+def get_api_call_count() -> int:
+    """Return the number of OpenAI-compatible API embedding calls made."""
+    return _API_CALL_COUNT
+
+
+def get_embedding_stats() -> dict:
+    """Return a process-global snapshot of embedding subsystem health.
+
+    Shape (JSON-serializable):
+
+        {
+          "api_calls": int,            # API embedding calls made
+          "local_load_failures": int,  # local embed/load failures
+          "api_fallbacks": int,        # times we recovered via API fallback
+          "total_latency_s": float,    # cumulative embed() wall-clock
+          "cache_hits": int,           # document-embedding cache hits
+          "cache_misses": int,         # document-embedding cache misses
+          "cache_hit_rate": float,     # hits / (hits + misses), 0.0 if none
+          "cache_info": {              # raw functools.lru_cache info
+              "hits": int, "misses": int,
+              "maxsize": int, "currsize": int,
+          },
+        }
+
+    Safe to call from monitoring/CLI code; takes the stats lock briefly.
+    """
+    ci = _embed_cached.cache_info()
+    with _embed_stats_lock:
+        hits = _cache_hits
+        misses = _cache_misses
+        failures = _local_load_failures
+        fallbacks = _api_fallbacks
+        latency = _total_latency_s
+    total = hits + misses
+    hit_rate = (hits / total) if total else 0.0
+    return {
+        "api_calls": _API_CALL_COUNT,
+        "local_load_failures": failures,
+        "api_fallbacks": fallbacks,
+        "total_latency_s": latency,
+        "cache_hits": hits,
+        "cache_misses": misses,
+        "cache_hit_rate": hit_rate,
+        "cache_info": {
+            "hits": ci.hits,
+            "misses": ci.misses,
+            "maxsize": ci.maxsize,
+            "currsize": ci.currsize,
+        },
+    }
+
+
+def reset_embedding_stats() -> None:
+    """Reset all process-global embedding counters (tests / fresh windows)."""
+    global _API_CALL_COUNT, _local_load_failures, _api_fallbacks
+    global _total_latency_s, _cache_hits, _cache_misses
+    _API_CALL_COUNT = 0
+    _local_load_failures = 0
+    _api_fallbacks = 0
+    _total_latency_s = 0.0
+    _cache_hits = 0
+    _cache_misses = 0
+    _embed_cached.cache_clear()

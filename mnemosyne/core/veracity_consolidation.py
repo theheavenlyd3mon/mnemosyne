@@ -8,12 +8,14 @@ Veracity tiers:
 - inferred:   0.7  (inferred from context)
 - tool:       0.5  (tool output, may be stale)
 - imported:   0.6  (imported from external source)
-- unknown:    0.8  (default, unverified)
+- unknown:    0.2  (default, unverified — LOWEST tier)
 
 Bayesian updating:
-- confidence = 1 - (0.7^n) where n = mention count
-- More mentions = higher confidence
-- Contradictions detected and flagged
+- Each mention increments confidence toward 1.0 by a fraction of the
+  remaining headroom: new = old + (1 - old) * veracity_weight * 0.3
+- Veracity weight scales how much each corroborating mention is trusted
+  (stated > inferred > imported > tool > unknown). More / higher-trust
+  mentions => higher confidence. Contradictions detected and flagged.
 
 Conflict resolution:
 - Same subject + predicate = potential conflict
@@ -119,16 +121,24 @@ logger = logging.getLogger(__name__)
 
 
 # Veracity weights
+# Higher tiers are explicitly corroborated / stated by the user; lower tiers
+# are progressively less trustworthy. 'unknown' is the DEFAULT and MUST be the
+# LOWEST tier — unverified input should never outrank corroborated evidence.
 VERACITY_WEIGHTS = {
     "stated": 1.0,
     "inferred": 0.7,
-    "tool": 0.5,
     "imported": 0.6,
-    "unknown": 0.8,
+    "tool": 0.5,
+    "unknown": 0.2,
 }
 
+# Default weight applied when a veracity label is outside the canonical
+# allowlist (clamped to 'unknown' at the trust boundary). Kept as a named
+# constant so the "lowest tier" rule stays in one place.
+_VERACITY_UNKNOWN_DEFAULT = VERACITY_WEIGHTS["unknown"]
+
 # Canonical allowlist for trust-boundary clamping. Anything outside this
-# set bypasses the recall weighting (VERACITY_WEIGHTS.get(..., 0.8) falls
+# set bypasses the recall weighting (VERACITY_WEIGHTS.get(..., _VERACITY_UNKNOWN_DEFAULT) falls
 # back to the 'unknown' weight) AND pollutes the contamination filter
 # downstream (which compares `veracity != 'stated'`). Callers at the
 # trust boundary (LLM output, importers, MCP tool args, batch ingest)
@@ -178,6 +188,21 @@ def clamp_veracity(raw, *, context: str = "veracity") -> str:
         context, raw_for_log,
     )
     return "unknown"
+
+
+def _parse_iso(value: str):
+    """Parse an ISO-8601 string into a `datetime` for recency comparison.
+
+    Returns ``datetime.min`` for empty / unparseable input so that
+    missing timestamps sort as the oldest. ISO-8601 without an explicit
+    timezone sorts correctly lexicographically too, but parsing gives a
+    robust, timezone-aware-agnostic ordering."""
+    if not value:
+        return datetime.min
+    try:
+        return datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        return datetime.min
 
 
 def aggregate_veracity(source_veracities) -> str:
@@ -425,20 +450,24 @@ class VeracityConsolidator:
                 raise
 
     def bayesian_update(self, current_confidence: float, veracity: str) -> float:
-        """
-        Update confidence using Bayesian formula.
-        
-        Formula: new_confidence = 1 - (0.7^n) where n = mention count
-        But we approximate with: new = old + (1 - old) * veracity_weight * 0.3
-        
+        """Update confidence toward 1.0 with each corroborating mention.
+
+        Formula: new = old + (1 - old) * veracity_weight * 0.3
+
+        This is the incremental approximation actually implemented in the
+        code (the earlier docstring's ``1 - (0.7^n)`` closed form did not
+        match it and has been corrected). The veracity weight rescales how
+        much each mention is trusted, so higher-trust tiers (stated) climb
+        faster than lower-trust ones (unknown). ``old`` is never decreased.
+
         Args:
-            current_confidence: Current confidence level
-            veracity: Veracity tier
-            
+            current_confidence: Current confidence level (0.0-1.0)
+            veracity: Veracity tier (stated/inferred/imported/tool/unknown)
+
         Returns:
-            float: Updated confidence
+            float: Updated confidence (clamped to <= 1.0)
         """
-        weight = VERACITY_WEIGHTS.get(veracity, 0.8)
+        weight = VERACITY_WEIGHTS.get(veracity, _VERACITY_UNKNOWN_DEFAULT)
         increment = (1.0 - current_confidence) * weight * 0.3
         return min(current_confidence + increment, 1.0)
     
@@ -533,7 +562,7 @@ class VeracityConsolidator:
                 # exists at line 38; same hunk that dropped the new logic
                 # also dropped the call.
                 fact_id = compute_fact_id(subject, predicate, object)
-                base_confidence = VERACITY_WEIGHTS.get(veracity, 0.8) * 0.5
+                base_confidence = VERACITY_WEIGHTS.get(veracity, _VERACITY_UNKNOWN_DEFAULT) * 0.5
 
                 sources = [source] if source else []
 
@@ -823,10 +852,28 @@ class VeracityConsolidator:
 
                 conflicts = cursor.fetchall()
                 for conflict in conflicts:
-                    # Auto-resolve: higher confidence wins
-                    if row["confidence"] > conflict["confidence"]:
+                    # Auto-resolve. Score each candidate on veracity weight
+                    # (higher-trust evidence should win) with recency as a
+                    # tie-breaker, NOT confidence alone — a slightly higher
+                    # confidence must not let a low-trust / stale fact
+                    # override a higher-veracity, more-recent one.
+                    row_score = (
+                        VERACITY_WEIGHTS.get(row["veracity"], _VERACITY_UNKNOWN_DEFAULT),
+                        _parse_iso(row["last_seen"] or ""),
+                        row["confidence"],
+                    )
+                    conflict_score = (
+                        VERACITY_WEIGHTS.get(conflict["veracity"], _VERACITY_UNKNOWN_DEFAULT),
+                        _parse_iso(conflict["last_seen"] or ""),
+                        conflict["confidence"],
+                    )
+                    if row_score >= conflict_score:
                         self.resolve_conflict_by_facts(
                             row["id"], conflict["id"]
+                        )
+                    else:
+                        self.resolve_conflict_by_facts(
+                            conflict["id"], row["id"]
                         )
 
     def resolve_conflict_by_facts(self, winning_id: str, losing_id: str):
