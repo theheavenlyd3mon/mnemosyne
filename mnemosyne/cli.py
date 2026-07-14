@@ -91,11 +91,9 @@ def _get_memory():
 
 
 def _resolve_default_scope() -> str:
-    """Resolve the default scope for CLI store calls."""
-    raw = os.environ.get("MNEMOSYNE_DEFAULT_SCOPE", "").strip().lower()
-    if raw in ("session", "global"):
-        return raw
-    return "session"
+    """Resolve the default scope for CLI store calls (delegates to shared helper)."""
+    from mnemosyne.tool_schemas import resolve_default_scope
+    return resolve_default_scope()
 
 
 def cmd_store(args):
@@ -181,17 +179,49 @@ def cmd_update(args):
 
 
 def cmd_delete(args):
-    """Delete a memory."""
+    """Delete a memory.
+
+    Default: SOFT delete (``mem.forget``) — the memory is retired but audit
+    history is preserved.
+
+    With ``--hard``: physically PURGE the memory and its associated structured
+    rows (triples where subject == memory_id, annotations where memory_id ==
+    memory_id, canonical facts where name == memory_id) in addition to the
+    working-memory delete — the right-to-be-forgotten / irreversible path.
+    """
     if not args:
-        _usage("Usage: mnemosyne delete <memory_id>")
-    memory_id = args[0]
+        _usage("Usage: mnemosyne delete <memory_id> [--hard]")
+    hard = "--hard" in args
+    positional = [a for a in args if not a.startswith("--")]
+    if not positional:
+        _usage("Usage: mnemosyne delete <memory_id> [--hard]")
+    memory_id = positional[0]
 
     mem = _get_memory()
     success = mem.forget(memory_id)
     if success:
         print(f"Deleted: {memory_id}")
     else:
-        _fail(f"Memory not found: {memory_id}", exit_code=1)
+        print(f"Memory not found: {memory_id}")
+
+    if hard:
+        # B2: physical purge across the structured stores by id.
+        purged = 0
+        try:
+            from mnemosyne.core.triples import TripleStore
+            from mnemosyne.core.annotations import AnnotationStore
+            from mnemosyne.core.canonical import CanonicalStore
+            ts = TripleStore(db_path=Path(mem.db_path))
+            purged += ts.purge(subject=memory_id)
+            as_ = AnnotationStore(db_path=Path(mem.db_path))
+            purged += as_.purge(memory_id=memory_id)
+            # canonical slot, keyed by (owner_id, name); purge by name across owners.
+            cs = CanonicalStore(db_path=Path(mem.db_path))
+            for owner in {r["owner_id"] for r in cs.export_all(include_history=True)}:
+                purged += cs.purge(owner_id=owner, name=memory_id)
+        except Exception as exc:  # pragma: no cover - defensive
+            print(f"Warning: hard-purge of structured stores failed: {exc}")
+        print(f"Hard-purged {purged} associated structured row(s).")
 
 
 def cmd_stats(args):
@@ -287,63 +317,144 @@ def cmd_export(args):
 
 
 def cmd_import(args):
-    """Import memories from JSON."""
-    if not args:
-        _usage("Usage: mnemosyne import <file.json>")
+    """Import memories from a JSON file or a cross-provider importer.
+
+    Usage:
+        mnemosyne import <file.json> [--dry-run]
+        mnemosyne import --from <provider> [--api-key KEY] [--user-id UID]
+                         [--agent-id AID] [--base-url URL] [--channel CID]
+                         [--session SID] [--dry-run] [--force]
+        mnemosyne import --list-providers
+    """
+    # --- Flags ---
+    from_provider = None
+    api_key = None
+    user_id = None
+    agent_id = None
+    base_url = None
+    channel_id = None
+    session_id = None
+    dry_run = False
+    force = False
+    positional = []
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--from":
+            if i + 1 >= len(args):
+                _fail("--from requires a provider name")
+            from_provider = args[i + 1]
+            i += 2
+        elif a == "--api-key":
+            api_key, i = _require_value(args, i, "--api-key", lambda v, _: v)
+        elif a == "--user-id":
+            user_id, i = _require_value(args, i, "--user-id", lambda v, _: v)
+        elif a == "--agent-id":
+            agent_id, i = _require_value(args, i, "--agent-id", lambda v, _: v)
+        elif a == "--base-url":
+            base_url, i = _require_value(args, i, "--base-url", lambda v, _: v)
+        elif a == "--channel":
+            channel_id, i = _require_value(args, i, "--channel", lambda v, _: v)
+        elif a == "--session":
+            session_id, i = _require_value(args, i, "--session", lambda v, _: v)
+        elif a == "--list-providers":
+            from mnemosyne.core.importers import list_providers, get_provider_info
+            print("Supported import providers:")
+            for p in list_providers():
+                info = get_provider_info(p)
+                req = "api_key" if info.get("env_key") else "keyless"
+                print(f"  {p:14s} {info.get('name', ''):28s} [{req}]")
+            return
+        elif a == "--dry-run":
+            dry_run = True
+            i += 1
+        elif a == "--force":
+            force = True
+            i += 1
+        elif a.startswith("--"):
+            _fail(f"Unknown import option: {a}")
+        else:
+            positional.append(a)
+            i += 1
+
+    # --- Provider import ---
+    if from_provider:
+        from_provider = from_provider.strip().lower()
+        mem = _get_memory()
+        # Resolve api key from explicit flag or provider env var
+        if not api_key:
+            from mnemosyne.core.importers import get_provider_info as _gpi
+            env_key = _gpi(from_provider).get("env_key")
+            if env_key:
+                api_key = os.environ.get(env_key, "") or None
+        try:
+            from mnemosyne.core.importers import import_from_provider
+            result = import_from_provider(
+                from_provider, mem,
+                api_key=api_key,
+                user_id=user_id,
+                agent_id=agent_id,
+                base_url=base_url,
+                dry_run=dry_run,
+                channel_id=channel_id,
+                session_id=session_id,
+                force=force,
+            )
+        except ValueError as e:
+            _fail(str(e))
+        except Exception as e:
+            _fail(f"Import from {from_provider} failed: {e}")
+        _print_import_result(result)
+        if result.errors:
+            raise SystemExit(1)
+        return
+
+    # --- File import (default) ---
+    if not positional:
+        _usage("Usage: mnemosyne import <file.json> | --from <provider> | --list-providers")
     mem = _get_memory()
     try:
-        result = mem.import_from_file(args[0])
+        result = mem.import_from_file(positional[0])
     except FileNotFoundError:
-        _fail(f"Import file not found: {args[0]}")
+        _fail(f"Import file not found: {positional[0]}")
     except json.JSONDecodeError as e:
-        _fail(f"Invalid JSON in import file {args[0]}: {e}")
+        _fail(f"Invalid JSON in import file {positional[0]}: {e}")
     except ValueError as e:
         _fail(str(e))
-    beam_stats = result.get("beam", {})
+    _print_import_result(result)
+    if result.errors:
+        raise SystemExit(1)
 
-    def _format_store_stats(stats, label):
-        """Format an import_all stats dict, exposing every bucket so the
-        renumbered count from C28 (rows preserved under a fresh id after
-        an id collision) doesn't silently disappear from the CLI summary.
 
-        Returns the label preceded by the count breakdown, e.g.
-        '3 new + 2 renumbered triples' or '5 triples'.
-        """
-        if not isinstance(stats, dict):
-            return f"0 {label}"
-        new = stats.get("inserted", 0)
-        renumbered = stats.get("imported_renumbered", 0)
-        skipped = stats.get("skipped", 0)
-        overwritten = stats.get("overwritten", 0)
-        parts = []
-        if new:
-            parts.append(f"{new} new")
-        if renumbered:
-            parts.append(f"{renumbered} renumbered")
-        if overwritten:
-            parts.append(f"{overwritten} overwritten")
-        if skipped:
-            parts.append(f"{skipped} skipped")
-        if not parts:
-            return f"0 {label}"
-        return f"{' + '.join(parts)} {label}"
-
+def _print_import_result(result) -> None:
+    """Pretty-print an ImporterResult (file or provider import)."""
+    if hasattr(result, "to_dict"):
+        d = result.to_dict()
+        errors = result.errors
+        pii = result.skipped_pii
+        preview = result.preview
+    else:
+        d = result
+        errors = d.get("errors", [])
+        pii = d.get("skipped_pii", [])
+        preview = d.get("preview", [])
     print(
-        f"Imported "
-        f"{beam_stats.get('working_memory', {}).get('inserted', 0)} working, "
-        f"{beam_stats.get('episodic_memory', {}).get('inserted', 0)} episodic, "
-        f"{result.get('legacy', {}).get('inserted', 0)} legacy, "
-        f"{_format_store_stats(result.get('triples', {}), 'triples')}, "
-        f"{_format_store_stats(result.get('annotations', {}), 'annotations')}"
+        f"Imported: provider={d.get('provider')} "
+        f"total={d.get('total', 0)} imported={d.get('imported', 0)} "
+        f"skipped={d.get('skipped', 0)} failed={d.get('failed', 0)}"
     )
-    # Sync events import stats (silently populated for v1.2 exports)
-    se_stats = result.get("sync_events", {})
-    if se_stats and se_stats.get("inserted", 0):
-        print(
-            f"        "
-            f"{_format_store_stats(se_stats, 'sync events')}"
-        )
-    print(f"        from {args[0]}")
+    if pii:
+        print(f"  ⚠ {len(pii)} PII/secret-bearing item(s) skipped")
+    if preview:
+        print(f"  preview ({len(preview)} of {d.get('total', 0)}):")
+        for item in preview:
+            content = (item.get("content") or "")[:80]
+            print(f"    - {content}")
+    if errors:
+        print("  Errors:")
+        for err in errors[:10]:
+            print(f"    - {err}")
 
 
 def cmd_import_hindsight(args):
@@ -1186,7 +1297,10 @@ def run_cli():
         print("  sleep                                  Run consolidation")
         print("  diagnose [--fix] [--dry-run] [--repair-vec-working]  Run diagnostics / optional repairs")
         print("  export [--include-sync-events] [file.json]    Export memories")
-        print("  import <file.json>                     Import memories")
+        print("  import <file.json>                     Import memories from a file export")
+        print("  import --from <provider> [--api-key KEY] [--dry-run] [--force]")
+        print("                                        Import from a provider (mem0, letta, zep, cognee, honcho, supermemory, hindsight, holographic)")
+        print("  import --list-providers               List supported import providers")
         print("  import-hindsight <file|url> [bank]     Import Hindsight memories")
         print("  bank list|create|delete [name]         Manage memory banks")
         print("  reindex [--model NAME] [--dry-run] [--yes] [--no-backup]")

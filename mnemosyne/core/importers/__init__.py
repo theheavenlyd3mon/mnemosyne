@@ -129,7 +129,7 @@ def get_provider_info(name: str) -> dict:
 
 def import_from_provider(provider: str, mnemosyne, dry_run: bool = False,
                          session_id: str = None, channel_id: str = None,
-                         **kwargs) -> ImporterResult:
+                         force: bool = False, **kwargs) -> ImporterResult:
     """Import memories from a supported provider into Mnemosyne.
 
     Args:
@@ -138,6 +138,7 @@ def import_from_provider(provider: str, mnemosyne, dry_run: bool = False,
         dry_run: If True, validate and transform but don't write.
         session_id: Override session for imported memories.
         channel_id: Channel to assign imported memories to.
+        force: If True, skip idempotency dedup and re-import everything.
         **kwargs: Provider-specific arguments (api_key, user_id, etc.)
 
     Returns:
@@ -160,6 +161,7 @@ def import_from_provider(provider: str, mnemosyne, dry_run: bool = False,
         dry_run=dry_run,
         session_id=session_id,
         channel_id=channel_id,
+        force=force,
     )
 
 

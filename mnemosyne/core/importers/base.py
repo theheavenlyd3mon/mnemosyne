@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Dict, Optional, Any
 
+from mnemosyne.core.filters import detect_secrets
+
 
 @dataclass
 class ImporterResult:
@@ -25,6 +27,8 @@ class ImporterResult:
     failed: int = 0
     errors: List[str] = field(default_factory=list)
     memory_ids: List[str] = field(default_factory=list)
+    skipped_pii: List[str] = field(default_factory=list)
+    preview: List[Dict] = field(default_factory=list)
     started_at: str = ""
     finished_at: str = ""
 
@@ -37,6 +41,8 @@ class ImporterResult:
             "failed": self.failed,
             "errors": self.errors[:20],  # cap at 20
             "memory_ids": self.memory_ids[:50],  # cap at 50
+            "skipped_pii": self.skipped_pii[:20],
+            "preview": self.preview[:5],
             "started_at": self.started_at,
             "finished_at": self.finished_at,
         }
@@ -62,7 +68,8 @@ class BaseImporter(ABC):
         self.config = kwargs
 
     def run(self, mnemosyne, dry_run: bool = False,
-            session_id: str = None, channel_id: str = None) -> ImporterResult:
+            session_id: str = None, channel_id: str = None,
+            force: bool = False) -> ImporterResult:
         """Full import pipeline: extract → validate → transform → import.
 
         Args:
@@ -70,6 +77,7 @@ class BaseImporter(ABC):
             dry_run: If True, validate and transform but don't write.
             session_id: Override session_id for imported memories.
             channel_id: Channel to assign imported memories to.
+            force: If True, skip idempotency dedup and re-import everything.
 
         Returns:
             ImporterResult with counts and errors.
@@ -100,27 +108,66 @@ class BaseImporter(ABC):
                 result.imported = len(memories)
                 result.skipped = 0
                 result.failed = 0
+                result.preview = memories[:5]
                 return result
 
-            # Phase 4: Import into Mnemosyne
+            # Track content hashes for idempotent re-import (GAP4)
+            seen_hashes = set()
+
             for mem_dict in memories:
                 try:
-                    # Allow session/channel overrides from CLI
-                    if session_id:
-                        mem_dict["session_id"] = session_id
-                    if channel_id:
-                        mem_dict["channel_id"] = channel_id
+                    # --- Identity pop (was duplicated in 5 provider overrides) ---
+                    author_id = mem_dict.pop("_author_id", None)
+                    author_type = mem_dict.pop("_author_type", None)
+                    chan = mem_dict.pop("_channel_id", None) or channel_id
+                    ts = mem_dict.pop("_timestamp", None)
+
+                    # Build metadata with original timestamp preserved
+                    meta = dict(mem_dict.get("metadata", {}))
+                    if ts:
+                        meta["imported_at_original"] = ts
+
+                    # --- PII / secret scan (GAP2): skip memories that look secret-bearing ---
+                    secrets = detect_secrets(mem_dict["content"])
+                    if secrets:
+                        result.skipped_pii.append(mem_dict["content"][:80])
+                        result.skipped += 1
+                        continue
+
+                    # --- Idempotency (GAP4): skip exact duplicates unless forced ---
+                    if not force:
+                        content_hash = self._content_hash(mem_dict["content"])
+                        if content_hash in seen_hashes:
+                            result.skipped += 1
+                            continue
+                        seen_hashes.add(content_hash)
 
                     mid = mnemosyne.remember(
                         content=mem_dict["content"],
                         source=mem_dict.get("source", self.provider_name),
                         importance=mem_dict.get("importance", 0.5),
-                        metadata=mem_dict.get("metadata", {}),
+                        metadata=meta,
                         valid_until=mem_dict.get("valid_until"),
                         scope=mem_dict.get("scope", "session"),
                     )
+
+                    # --- Identity write (was duplicated in 5 provider overrides) ---
+                    if author_id or author_type or chan:
+                        try:
+                            mnemosyne.beam.conn.execute("""
+                                UPDATE working_memory
+                                SET author_id = COALESCE(author_id, ?),
+                                    author_type = COALESCE(author_type, ?),
+                                    channel_id = COALESCE(channel_id, ?)
+                                WHERE id = ?
+                            """, (author_id, author_type, chan, mid))
+                            mnemosyne.beam.conn.commit()
+                        except Exception:
+                            pass  # Identity update is best-effort
+
                     result.memory_ids.append(mid)
                     result.imported += 1
+
                 except Exception as e:
                     result.failed += 1
                     result.errors.append(
@@ -166,13 +213,10 @@ class BaseImporter(ABC):
             return False
         if not isinstance(raw_data, list):
             return False
-        # At minimum, each item should be a dict with 'content'
+        # At minimum, each item should be a dict
         for item in raw_data:
             if not isinstance(item, dict):
                 return False
-            if "content" not in item and "memory" not in item and "text" not in item:
-                # Allow common aliases — transform() handles normalization
-                pass
         return True
 
     @staticmethod

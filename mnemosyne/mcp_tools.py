@@ -30,7 +30,7 @@ except ImportError:
 from mnemosyne.core.memory import Mnemosyne
 from mnemosyne.core.beam import BeamMemory
 
-from mnemosyne.tool_schemas import ALL_TOOL_SCHEMAS
+from mnemosyne.tool_schemas import ALL_TOOL_SCHEMAS, resolve_default_scope
 from mnemosyne.batch_tool import (
     BatchValidationError,
     apply_beam_batch,
@@ -49,65 +49,6 @@ for _s in ALL_TOOL_SCHEMAS:
     if "parameters" in _t:
         _t["inputSchema"] = _t.pop("parameters")
     TOOLS.append(_t)
-
-# ---------------------------------------------------------------------------
-# Individual tool schemas (lazy - computed on first access)
-# ---------------------------------------------------------------------------
-
-def _get_schema(name: str) -> Dict[str, Any]:
-    """Extract inputSchema from TOOLS by tool name."""
-    for tool in TOOLS:
-        if tool["name"] == name:
-            return tool["inputSchema"]
-    raise KeyError(f"Tool not found: {name}")
-
-class _SchemaProxy:
-    """Lazy proxy to access tool schemas after TOOLS is populated."""
-    def __init__(self, name: str):
-        self._name = name
-        self._schema = None
-    
-    def __getattr__(self, attr):
-        if self._schema is None:
-            self._schema = _get_schema(self._name)
-        return getattr(self._schema, attr)
-    
-    def __getitem__(self, key):
-        if self._schema is None:
-            self._schema = _get_schema(self._name)
-        return self._schema[key]
-    
-    def __contains__(self, key):
-        if self._schema is None:
-            self._schema = _get_schema(self._name)
-        return key in self._schema
-    
-    def get(self, key, default=None):
-        if self._schema is None:
-            self._schema = _get_schema(self._name)
-        return self._schema.get(key, default)
-    
-    def __iter__(self):
-        if self._schema is None:
-            self._schema = _get_schema(self._name)
-        return iter(self._schema)
-    
-    def __len__(self):
-        if self._schema is None:
-            self._schema = _get_schema(self._name)
-        return len(self._schema)
-    
-    def __repr__(self):
-        if self._schema is None:
-            self._schema = _get_schema(self._name)
-        return repr(self._schema)
-
-_REMEMBER_SCHEMA = _SchemaProxy("mnemosyne_remember")
-_RECALL_SCHEMA = _SchemaProxy("mnemosyne_recall")
-_SLEEP_SCHEMA = _SchemaProxy("mnemosyne_sleep")
-_SCRATCHPAD_READ_SCHEMA = _SchemaProxy("mnemosyne_scratchpad_read")
-_SCRATCHPAD_WRITE_SCHEMA = _SchemaProxy("mnemosyne_scratchpad_write")
-_GET_STATS_SCHEMA = _SchemaProxy("mnemosyne_stats")
 
 # ---------------------------------------------------------------------------
 # Helper functions
@@ -159,15 +100,8 @@ def _resolve_bank(arguments: Dict[str, Any]) -> str:
 
 
 def _resolve_default_scope() -> str:
-    """Resolve default scope for remember() calls.
-    
-    Precedence: MNEMOSYNE_DEFAULT_SCOPE env var, falling back to 'session'.
-    Only 'session' and 'global' are accepted; unrecognized values fall through
-    to the hardcoded default."""
-    raw = os.environ.get("MNEMOSYNE_DEFAULT_SCOPE", "").strip().lower()
-    if raw in ("session", "global"):
-        return raw
-    return "session"
+    """Resolve default scope for remember() calls (delegates to shared helper)."""
+    return resolve_default_scope()
 
 
 def _serialize(obj):
@@ -839,8 +773,14 @@ def _handle_import(arguments: Dict[str, Any]) -> Dict[str, Any]:
             base_url=base_url,
             dry_run=dry_run,
             channel_id=channel_id,
+            force=force,
         )
-        return _serialize(result.to_dict() if hasattr(result, "to_dict") else result)
+        resp: dict = result.to_dict()
+        if resp.get("skipped_pii"):
+            resp["pii_warning"] = (
+                f"{len(resp['skipped_pii'])} item(s) skipped: PII/secret-bearing content detected"
+            )
+        return _serialize(resp)
 
     if not input_path:
         return {"error": "Either input_path (for file import) or provider (for cross-provider import) is required"}

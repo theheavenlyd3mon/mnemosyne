@@ -8,7 +8,25 @@ Every schema dict uses the key "parameters" (JSON Schema style).
 The MCP server layer renames it to "inputSchema" at registration time.
 """
 
+import os
 from typing import Dict, Any, List
+
+
+def resolve_default_scope() -> str:
+    """Resolve the default scope for remember() calls.
+
+    Precedence: MNEMOSYNE_DEFAULT_SCOPE env var, falling back to 'session'.
+    Only 'session' and 'global' are accepted; unrecognized values fall through
+    to the hardcoded default.
+
+    Shared by mcp_tools, cli, and integrations so scope resolution is
+    identical across every entry point.
+    """
+    raw = os.environ.get("MNEMOSYNE_DEFAULT_SCOPE", "").strip().lower()
+    if raw in ("session", "global"):
+        return raw
+    return "session"
+
 
 REMEMBER_SCHEMA = {
     "name": "mnemosyne_remember",
@@ -473,7 +491,7 @@ BATCH_SCHEMA = {
 
 IMPORT_SCHEMA = {
     "name": "mnemosyne_import",
-    "description": "Import Mnemosyne memories from a JSON file or another memory provider (Hindsight, Mem0). Idempotent by default.",
+    "description": "Import Mnemosyne memories from a JSON file or another memory provider (mem0, letta, zep, cognee, honcho, supermemory, hindsight, holographic). Idempotent by default (skips exact duplicates, skips PII/secret-bearing content).",
     "parameters": {
         "type": "object",
         "properties": {
@@ -483,7 +501,7 @@ IMPORT_SCHEMA = {
             },
             "provider": {
                 "type": "string",
-                "description": "Provider to import from: 'hindsight', 'mem0'. Requires api_key.",
+                "description": "Provider to import from: 'mem0', 'letta', 'zep', 'cognee', 'honcho', 'supermemory', 'hindsight', or 'holographic'. Requires api_key unless the provider is keyless (hindsight, holographic).",
             },
             "api_key": {
                 "type": "string",
